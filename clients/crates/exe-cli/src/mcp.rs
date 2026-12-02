@@ -1,13 +1,13 @@
 //! `exe mcp` — the caller half, spoken as an MCP server on stdio.
 //!
 //! This is the only way eXe gets into an agent harness that never heard of eXe:
-//! the harness spawns this process and hands the model a few tools. The key lives
-//! in this machine's configuration, never in the harness's, and never at the relay
-//! — the relay stays a blind queue either way.
+//! the harness spawns this process and hands the model device tools. The key
+//! lives in this machine's configuration, never in the harness's, and never at
+//! the relay — the relay stays a blind queue either way.
 //!
-//! Tools are namespaced (`exe_bash`, not `bash`) because a harness offers one flat
-//! list: every agent already owns a shell, and a bridge that files built-ins first
-//! would shadow a bare `bash` before the model ever sees it.
+//! Tools are namespaced (`exe_bash`, not `bash`) because a harness offers one
+//! flat list: every agent already owns a shell, and a bridge that files
+//! built-ins first would shadow a bare `bash` before the model ever sees it.
 use anyhow::{bail, Context, Result};
 use exe_core::protocol::{open_blob, request_headers, CallEnvelope, ResultEnvelope};
 use exe_core::{unix_now, Identity};
@@ -137,9 +137,6 @@ struct Outcome {
 
 struct Caller {
     http: reqwest::Client,
-    /// Resolved on first use, not at startup: a harness spawns this process at
-    /// login, and a relay that is briefly unreachable must not look like a dead
-    /// MCP server.
     cloud: tokio::sync::Mutex<Option<String>>,
     identity: Identity,
     config: Config,
@@ -171,7 +168,6 @@ impl Caller {
         })
     }
 
-    /// The first endpoint that answers as an eXe relay, remembered once found.
     async fn base(&self) -> Result<String> {
         if let Some(cloud) = self.cloud.lock().await.clone() {
             return Ok(cloud);
@@ -228,8 +224,6 @@ impl Caller {
         })
     }
 
-    /// One call: seal, queue, wait, open. The waiting is the caller's problem,
-    /// which is why the relay can stay a queue and a poll.
     async fn call(
         &self,
         device: &str,
@@ -283,7 +277,11 @@ impl Caller {
             let status = detail["call"]["status"].as_str().unwrap_or("queued");
             match status {
                 "queued" | "received" => {}
-                "succeeded" | "failed" => return self.settle(&envelope, &detail).await,
+                "succeeded" | "failed" => {
+                    let outcome = self.settle(&envelope, &detail).await;
+                    self.ack(&call_id).await;
+                    return outcome;
+                }
                 "cancelled" => bail!("the call was cancelled"),
                 "expired" => bail!("the call expired before the device answered"),
                 "lost" => bail!(
@@ -299,6 +297,18 @@ impl Caller {
 
     async fn cancel(&self, call_id: &str) {
         let path = format!("/api/calls/{call_id}/cancel");
+        let Ok(cloud) = self.base().await else { return };
+        let request = signed(
+            self.http.post(format!("{cloud}{path}")),
+            &self.identity,
+            "POST",
+            &path,
+        );
+        let _ = request.send().await;
+    }
+
+    async fn ack(&self, call_id: &str) {
+        let path = format!("/api/calls/{call_id}/ack");
         let Ok(cloud) = self.base().await else { return };
         let request = signed(
             self.http.post(format!("{cloud}{path}")),
@@ -341,7 +351,7 @@ fn tool_list(prefix: &str, devices: &BTreeMap<String, String>) -> Value {
     let labels: Vec<&String> = devices.keys().collect();
     let mut device_schema = json!({
         "type": "string",
-        "description": "Device label, exactly as `{prefix}_devices` reports it."
+        "description": format!("Device label, exactly as `{prefix}_devices` reports it.")
     });
     if !labels.is_empty() {
         device_schema["enum"] = json!(labels);
@@ -382,15 +392,73 @@ fn tool_list(prefix: &str, devices: &BTreeMap<String, String>) -> Value {
         },
         {
             "name": format!("{prefix}_image"),
-            "description": "Read an image file on a REMOTE device and return it as an image. \
-                            Useful for screenshots: take one with the shell tool, then read it.",
+            "description": "Read an image file (PNG, JPEG, WebP, or GIF, up to 4 MiB) on a REMOTE \
+                            device and return it as an image.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device": device_schema,
-                    "path": { "type": "string", "description": "Absolute path of a png, jpeg, webp or gif on the device." }
+                    "path": { "type": "string", "description": "Path of a png, jpeg, webp or gif on the device." }
                 },
                 "required": ["device", "path"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": true }
+        },
+        {
+            "name": format!("{prefix}_browser"),
+            "description": "Control an isolated Chromium/Chrome/Edge browser on a REMOTE device \
+                            (navigate/open, evaluate, click, type, screenshot).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": device_schema,
+                    "action": {
+                        "type": "string",
+                        "enum": ["navigate", "open", "evaluate", "click", "type", "screenshot"],
+                        "description": "Browser action to perform."
+                    },
+                    "url": { "type": "string", "description": "HTTP(S) URL for navigate/open." },
+                    "selector": { "type": "string", "description": "CSS selector for click/type." },
+                    "text": { "type": "string", "description": "JS expression for evaluate, or text for type." }
+                },
+                "required": ["device", "action"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "openWorldHint": true }
+        },
+        {
+            "name": format!("{prefix}_computer"),
+            "description": "Perform a desktop action on a REMOTE device (move, click, type, screenshot).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": device_schema,
+                    "action": {
+                        "type": "string",
+                        "enum": ["move", "click", "type", "screenshot"],
+                        "description": "Desktop action to perform."
+                    },
+                    "x": { "type": "number", "description": "Horizontal coordinate for move/click." },
+                    "y": { "type": "number", "description": "Vertical coordinate for move/click." },
+                    "text": { "type": "string", "description": "Text to type for type." }
+                },
+                "required": ["device", "action"],
+                "additionalProperties": false
+            },
+            "annotations": { "destructiveHint": true, "openWorldHint": true }
+        },
+        {
+            "name": format!("{prefix}_diagnostics"),
+            "description": "Run a non-invasive capability check on a REMOTE device (fixed echo test, \
+                            browser binary detection, display session check) without launching a browser \
+                            or touching the desktop.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": device_schema
+                },
+                "required": ["device"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true, "openWorldHint": true }
@@ -400,25 +468,6 @@ fn tool_list(prefix: &str, devices: &BTreeMap<String, String>) -> Value {
 
 fn failed(text: impl Into<String>) -> Value {
     json!({ "content": [{ "type": "text", "text": text.into() }], "isError": true })
-}
-
-fn sh_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', r#"'\''"#))
-}
-
-fn mime_of(path: &str) -> &'static str {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".png") {
-        "image/png"
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-        "image/jpeg"
-    } else if lower.ends_with(".webp") {
-        "image/webp"
-    } else if lower.ends_with(".gif") {
-        "image/gif"
-    } else {
-        "application/octet-stream"
-    }
 }
 
 fn address_of(config: &Config, device: &str) -> Result<String> {
@@ -454,8 +503,6 @@ async fn call_tool(caller: &Caller, name: &str, args: &Value, cancel: Arc<Atomic
                 })),
             }
         }
-        let status = DeviceStatus::default();
-        let _ = status;
         return json!({
             "content": [{ "type": "text", "text": serde_json::to_string_pretty(&rows).unwrap_or_default() }],
             "structuredContent": { "devices": rows },
@@ -493,13 +540,66 @@ async fn call_tool(caller: &Caller, name: &str, args: &Value, cancel: Arc<Atomic
         let Some(path) = args.get("path").and_then(Value::as_str) else {
             return failed("`path` is required");
         };
-        // One round trip: the device base64s the file, and the relay's attachment
-        // path carries it whole. `tr -d` keeps the payload on one line so the JSON
-        // string stays valid whatever the platform's base64 defaults are.
-        let command = format!("base64 < {} | tr -d '\\n'", sh_quote(path));
-        let call_args = json!({ "command": command, "timeout_seconds": 120 });
-        return match caller.call(&address, "shell", call_args, 180, cancel).await {
+        let call_args = json!({ "path": path });
+        return match caller
+            .call(&address, "view_image", call_args, 180, cancel)
+            .await
+        {
             Ok(outcome) => image_result(device, path, outcome),
+            Err(error) => failed(format!("exe: {error}")),
+        };
+    }
+
+    if name == format!("{prefix}_browser") {
+        let Some(action) = args.get("action").and_then(Value::as_str) else {
+            return failed("`action` is required");
+        };
+        let mut call_args = json!({ "action": action });
+        for key in ["url", "selector", "text"] {
+            if let Some(value) = args.get(key) {
+                call_args[key] = value.clone();
+            }
+        }
+        return match caller
+            .call(&address, "browser_control", call_args, 120, cancel)
+            .await
+        {
+            Ok(outcome) => action_result(device, "browser_control", action, outcome),
+            Err(error) => failed(format!("exe: {error}")),
+        };
+    }
+
+    if name == format!("{prefix}_computer") {
+        let Some(action) = args.get("action").and_then(Value::as_str) else {
+            return failed("`action` is required");
+        };
+        let mut call_args = json!({ "action": action });
+        for key in ["x", "y", "text"] {
+            if let Some(value) = args.get(key) {
+                call_args[key] = value.clone();
+            }
+        }
+        return match caller
+            .call(
+                &address,
+                "computer_use",
+                call_args,
+                DEFAULT_TTL_SECONDS,
+                cancel,
+            )
+            .await
+        {
+            Ok(outcome) => action_result(device, "computer_use", action, outcome),
+            Err(error) => failed(format!("exe: {error}")),
+        };
+    }
+
+    if name == format!("{prefix}_diagnostics") {
+        return match caller
+            .call(&address, "diagnostics", json!({}), 60, cancel)
+            .await
+        {
+            Ok(outcome) => diagnostics_result(device, outcome),
             Err(error) => failed(format!("exe: {error}")),
         };
     }
@@ -508,12 +608,6 @@ async fn call_tool(caller: &Caller, name: &str, args: &Value, cancel: Arc<Atomic
 }
 
 /// The device's answer, whole.
-///
-/// A result too big for one row travels as an attachment — and the attachment is
-/// the device's entire answer, the same JSON document `exec` produced, sealed.
-/// It is not a stream of stdout: the JSON that wraps the stream comes with it.
-/// Treating it as the stream is how a picture became an invalid base64 string
-/// the moment it grew past the inline budget.
 fn whole(outcome: Outcome) -> Value {
     match outcome.attachment {
         Some(bytes) => match serde_json::from_slice::<Value>(&bytes) {
@@ -559,15 +653,13 @@ fn shell_result(device: &str, command: &str, outcome: Outcome) -> Value {
 
 fn image_result(device: &str, path: &str, outcome: Outcome) -> Value {
     let body = whole(outcome);
+    if !body["ok"].as_bool().unwrap_or(false) {
+        let error = body["error"]
+            .as_str()
+            .unwrap_or("the device could not read the image");
+        return failed(format!("exe: {error}"));
+    }
     let output = &body["output"];
-    let base64: String = output["stdout"]
-        .as_str()
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect();
-    // The row carries a preview when the answer was too big to sit in it. A
-    // preview of base64 is still base64 — short, and pretending to be a
-    // picture. Say what happened instead of handing over the first 32 KiB.
     if output["truncated"].as_bool().unwrap_or(false) {
         let reason = body["blob"]["error"]
             .as_str()
@@ -578,10 +670,10 @@ fn image_result(device: &str, path: &str, outcome: Outcome) -> Value {
              preview{reason}. Downscale it on the device first."
         ));
     }
+    let base64 = output["data"].as_str().unwrap_or_default();
+    let media_type = output["media_type"].as_str().unwrap_or("image/png");
     if base64.is_empty() {
-        return failed(format!(
-            "exe: {device} returned nothing for {path} (not a file, or base64 is missing there)"
-        ));
+        return failed(format!("exe: {device} returned no image bytes for {path}"));
     }
     if base64.len() > MAX_IMAGE_BASE64 {
         return failed(format!(
@@ -592,10 +684,78 @@ fn image_result(device: &str, path: &str, outcome: Outcome) -> Value {
     }
     json!({
         "content": [
-            { "type": "image", "data": base64, "mimeType": mime_of(path) },
+            { "type": "image", "data": base64, "mimeType": media_type },
             { "type": "text", "text": format!("[{device}] {path}") }
         ],
-        "structuredContent": { "device": device, "path": path, "bytes_base64": base64.len() },
+        "structuredContent": {
+            "device": device,
+            "path": path,
+            "media_type": media_type,
+            "bytes_base64": base64.len()
+        },
+    })
+}
+
+fn action_result(device: &str, tool: &str, action: &str, outcome: Outcome) -> Value {
+    let body = whole(outcome);
+    if !body["ok"].as_bool().unwrap_or(false) {
+        let error = body["error"].as_str().unwrap_or("the device action failed");
+        return failed(format!("exe: {error}"));
+    }
+    let output = &body["output"];
+    if action == "screenshot" {
+        if output["truncated"].as_bool().unwrap_or(false) {
+            let reason = body["blob"]["error"]
+                .as_str()
+                .map(|error| format!(" ({error})"))
+                .unwrap_or_default();
+            return failed(format!("exe: screenshot did not arrive whole{reason}."));
+        }
+        if let Some(data) = output["data"].as_str().filter(|d| !d.is_empty()) {
+            return json!({
+                "content": [
+                    { "type": "image", "data": data, "mimeType": "image/png" },
+                    { "type": "text", "text": format!("[{device}] {tool} screenshot") }
+                ],
+                "structuredContent": {
+                    "device": device,
+                    "tool": tool,
+                    "action": action,
+                    "bytes_base64": data.len()
+                },
+            });
+        }
+    }
+    json!({
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string_pretty(output).unwrap_or_default()
+        }],
+        "structuredContent": {
+            "device": device,
+            "tool": tool,
+            "action": action,
+            "output": output
+        },
+    })
+}
+
+fn diagnostics_result(device: &str, outcome: Outcome) -> Value {
+    let body = whole(outcome);
+    if !body["ok"].as_bool().unwrap_or(false) {
+        let error = body["error"].as_str().unwrap_or("diagnostics failed");
+        return failed(format!("exe: {error}"));
+    }
+    let output = &body["output"];
+    json!({
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string_pretty(output).unwrap_or_default()
+        }],
+        "structuredContent": {
+            "device": device,
+            "diagnostics": output
+        },
     })
 }
 
@@ -618,7 +778,6 @@ fn initialize_result(requested: Option<&str>) -> Value {
     })
 }
 
-/// Answers one message. Requests get a reply; notifications do not.
 async fn handle(caller: &Caller, message: &Value, cancel: Arc<AtomicBool>) -> Option<Value> {
     let id = message.get("id").cloned();
     let method = message
@@ -657,8 +816,6 @@ async fn handle(caller: &Caller, message: &Value, cancel: Arc<AtomicBool>) -> Op
     }
 }
 
-/// `exe mcp`: serve until stdin closes. Everything non-protocol goes to stderr —
-/// stdout is the wire.
 pub async fn serve() -> Result<()> {
     let (config, created) = load_or_create()?;
     if created {
@@ -763,7 +920,17 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec!["exe_devices", "exe_bash", "exe_image"]);
+        assert_eq!(
+            names,
+            vec![
+                "exe_devices",
+                "exe_bash",
+                "exe_image",
+                "exe_browser",
+                "exe_computer",
+                "exe_diagnostics",
+            ]
+        );
         for name in names {
             assert!(
                 name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
@@ -777,11 +944,10 @@ mod tests {
     fn the_prefix_is_configurable_because_two_pools_may_coexist() {
         let tools = tool_list("work", &BTreeMap::new());
         assert_eq!(tools[1]["name"], "work_bash");
+        assert_eq!(tools[3]["name"], "work_browser");
     }
 
-    /// A result past the inline budget, as the relay delivers it: the row is a
-    /// preview with a pointer, the attachment is the device's whole answer.
-    fn attached(answer: Value) -> Outcome {
+    fn attached_shell(answer: Value) -> Outcome {
         let stdout = answer["output"]["stdout"].as_str().unwrap_or_default();
         let full = answer.to_string();
         Outcome {
@@ -801,18 +967,41 @@ mod tests {
         }
     }
 
+    fn attached_image(png: &str) -> Outcome {
+        let full = json!({
+            "ok": true,
+            "output": {
+                "tool": "view_image",
+                "data": png,
+                "media_type": "image/png",
+                "bytes": 68,
+            }
+        })
+        .to_string();
+        Outcome {
+            body: json!({
+                "ok": true,
+                "output": {
+                    "tool": "view_image",
+                    "media_type": "image/png",
+                    "truncated": true,
+                    "bytes": 68,
+                    "data_bytes": png.len(),
+                },
+                "blob": { "bytes": full.len() },
+            }),
+            attachment: Some(full.into_bytes()),
+        }
+    }
+
     fn answer(stdout: &str) -> Value {
         json!({ "ok": true, "output": { "tool": "shell", "exit_code": 0, "stdout": stdout, "stderr": "" } })
     }
 
-    /// The bug this test exists for: past 64 KiB inline, the picture came back
-    /// as the JSON document that wrapped it, and the harness said "Invalid
-    /// Base64 string". A big picture must arrive as the same bytes a small one
-    /// does.
     #[test]
     fn a_big_picture_arrives_whole_rather_than_as_the_json_around_it() {
         let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-        let result = image_result("box", "/tmp/dot.png", attached(answer(png)));
+        let result = image_result("box", "/tmp/dot.png", attached_image(png));
         assert_eq!(result["isError"], Value::Null);
         assert_eq!(result["content"][0]["type"], "image");
         assert_eq!(result["content"][0]["data"], png);
@@ -820,21 +1009,16 @@ mod tests {
         assert_eq!(result["structuredContent"]["bytes_base64"], png.len());
     }
 
-    /// The other half: when the attachment never arrived, the row's preview is
-    /// a truncated picture. Naming that beats shipping 32 KiB of base64 that
-    /// decodes to nonsense.
     #[test]
     fn a_picture_that_could_not_be_attached_is_named_as_such() {
         let outcome = Outcome {
             body: json!({
                 "ok": true,
                 "output": {
-                    "tool": "shell",
-                    "exit_code": 0,
-                    "stdout": "iVBORw0KGgo",
-                    "stderr": "",
+                    "tool": "view_image",
+                    "media_type": "image/png",
                     "truncated": true,
-                    "stdout_bytes": 10_000_000,
+                    "data_bytes": 10_000_000,
                 },
                 "blob": { "error": "an attachment may not exceed 16777216 bytes" },
             }),
@@ -847,18 +1031,15 @@ mod tests {
         assert!(text.contains("16777216"), "{text}");
     }
 
-    /// `exe_bash` had the same mistake: a large answer's text was the answer's
-    /// JSON, not the answer.
     #[test]
     fn a_big_bash_answer_keeps_its_own_text() {
-        let result = shell_result("box", "printf hello", attached(answer("hello")));
+        let result = shell_result("box", "printf hello", attached_shell(answer("hello")));
         assert_eq!(result["structuredContent"]["stdout"], "hello");
         assert_eq!(result["structuredContent"]["truncated"], false);
         let text = result["content"][0]["text"].as_str().unwrap();
         assert_eq!(text, "[box] $ printf hello\nexit 0\nhello");
     }
 
-    /// A small answer never had an attachment, and still does not need one.
     #[test]
     fn a_small_answer_is_read_from_the_row() {
         let outcome = Outcome {
@@ -871,8 +1052,18 @@ mod tests {
     }
 
     #[test]
-    fn a_path_with_a_quote_cannot_break_out_of_the_shell() {
-        assert_eq!(sh_quote("/tmp/a b.png"), "'/tmp/a b.png'");
-        assert_eq!(sh_quote("/tmp/it's.png"), r#"'/tmp/it'\''s.png'"#);
+    fn browser_screenshot_comes_back_as_an_image_block() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let outcome = Outcome {
+            body: json!({
+                "ok": true,
+                "output": { "tool": "browser_control", "data": png }
+            }),
+            attachment: None,
+        };
+        let result = action_result("box", "browser_control", "screenshot", outcome);
+        assert_eq!(result["content"][0]["type"], "image");
+        assert_eq!(result["content"][0]["mimeType"], "image/png");
+        assert_eq!(result["content"][0]["data"], png);
     }
 }

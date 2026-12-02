@@ -95,7 +95,10 @@ phone   = "<设备地址>"
 |---|---|
 | `exe_devices` | 列出设备，以及它们是否已登记、是否在线 |
 | `exe_bash` | 在**远端设备**上执行 shell（`device` / `command` / `cwd` / `timeout_seconds`） |
-| `exe_image` | 读设备上的图片，作为图片交给模型（截图 → 看） |
+| `exe_image` | 原生读设备上的图片（PNG/JPEG/WebP/GIF，≤ 4 MiB），作为图片交给模型 |
+| `exe_browser` | 控制远端设备隔离 profile 的浏览器（`navigate`/`open`/`evaluate`/`click`/`type`/`screenshot`） |
+| `exe_computer` | 操作远端设备桌面（`move`/`click`/`type`/`screenshot`） |
+| `exe_diagnostics` | 非侵入式检查远端设备 shell / 浏览器 / 桌面可用性 |
 
 工具名带前缀是刻意的：harness 把所有 server 的工具拍平成一张表，而每个 agent 本来就有
 自己的 `bash`；裸名会被内建工具或先到的 server 遮蔽。

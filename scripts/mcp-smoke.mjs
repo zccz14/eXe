@@ -108,7 +108,7 @@ async function main() {
     assert.ok(hello.capabilities.tools, "tools are advertised");
 
     const listed = await rpc("tools/list", {});
-    assert.deepEqual(listed.tools.map((tool) => tool.name), ["exe_devices", "exe_bash", "exe_image"]);
+    assert.deepEqual(listed.tools.map((tool) => tool.name), ["exe_devices", "exe_bash", "exe_image", "exe_browser", "exe_computer", "exe_diagnostics"]);
     for (const tool of listed.tools) assert.equal(tool.inputSchema.type, "object");
 
     const devices = await rpc("tools/call", { name: "exe_devices", arguments: {} });
@@ -138,6 +138,10 @@ async function main() {
     assert.equal(image.content[0].type, "image");
     assert.equal(image.content[0].mimeType, "image/png");
     assert.equal(image.content[0].data, png, "the bytes survive the round trip");
+
+    const diag = await rpc("tools/call", { name: "exe_diagnostics", arguments: { device: "box" } });
+    assert.notEqual(diag.isError, true, JSON.stringify(diag));
+    assert.equal(diag.structuredContent.diagnostics.shell.status, "ready");
 
     // An unknown label is a plain, actionable failure — not a crash.
     const missing = await rpc("tools/call", { name: "exe_bash", arguments: { device: "nope", command: "true" } });

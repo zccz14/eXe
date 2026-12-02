@@ -115,10 +115,10 @@ function render(tools: Map<string, Definition>, name: string, args: unknown, val
   return definition.output.render(args, value as never);
 }
 
-test("three tools, every name prefixed and every schema the registry's kind of schema", () => {
+test("six tools, every name prefixed and every schema the registry's kind of schema", () => {
   const { ctx, tools } = harness();
   apply(ctx, Config({}));
-  assert.deepEqual([...tools.keys()], ["exe_devices", "exe_bash", "exe_image"]);
+  assert.deepEqual([...tools.keys()], ["exe_devices", "exe_bash", "exe_image", "exe_browser", "exe_computer", "exe_diagnostics"]);
   for (const definition of tools.values()) {
     assert.doesNotThrow(() => assertSupportedJsonSchema(definition.output.schema));
     assert.ok(definition.description.length > 80, `${definition.name} needs a description a model can act on`);
@@ -128,7 +128,7 @@ test("three tools, every name prefixed and every schema the registry's kind of s
 test("the prefix is configuration, because two pools may coexist", () => {
   const { ctx, tools } = harness();
   apply(ctx, Config({ toolPrefix: "box" }));
-  assert.deepEqual([...tools.keys()], ["box_devices", "box_bash", "box_image"]);
+  assert.deepEqual([...tools.keys()], ["box_devices", "box_bash", "box_image", "box_browser", "box_computer", "box_diagnostics"]);
 });
 
 test("a shell command runs on the device and comes back as text", async () => {
@@ -171,7 +171,7 @@ test("a command the device killed at its timeout says so", async () => {
 
 test("a screenshot on the device arrives as an image, not as base64", async () => {
   const simulator = simulateDevice({
-    answer: () => ({ ok: true, output: { tool: "shell", exit_code: 0, stdout: `${PNG}\n`, stderr: "" } }),
+    answer: (call) => { assert.equal(call.name, "view_image"); return { ok: true, output: { tool: "view_image", data: PNG, media_type: "image/png", bytes: 68 } }; },
   });
   configure(simulator.address);
   globalThis.fetch = simulator.fetch;
@@ -201,7 +201,7 @@ test("a screenshot on the device arrives as an image, not as base64", async () =
 
 test("base64 that is not an image is named, not handed over", async () => {
   const simulator = simulateDevice({
-    answer: () => ({ ok: true, output: { tool: "shell", exit_code: 0, stdout: "bm90IGFuIGltYWdl", stderr: "" } }),
+    answer: () => ({ ok: true, output: { tool: "view_image", data: "bm90IGFuIGltYWdl", media_type: "image/png" } }),
   });
   configure(simulator.address);
   globalThis.fetch = simulator.fetch;
@@ -277,4 +277,31 @@ test("a missing caller key fails at call time, with the command that fixes it", 
   const { ctx, tools } = harness();
   apply(ctx, Config({}));
   await assert.rejects(execute(tools, "exe_bash", { device: "lab", command: "true" }), /exe mcp init/);
+});
+
+test("browser and computer screenshots arrive as image attachments, and diagnostics returns structured status", async () => {
+  const simulator = simulateDevice({
+    answer: (call) => {
+      if (call.name === "browser_control") return { ok: true, output: { tool: "browser_control", data: PNG } };
+      if (call.name === "computer_use") return { ok: true, output: { tool: "computer_use", action: "screenshot", data: PNG } };
+      if (call.name === "diagnostics") return { ok: true, output: { tool: "diagnostics", shell: { status: "ready", detail: "shell_ok" } } };
+      return { ok: true, output: {} };
+    },
+  });
+  configure(simulator.address);
+  globalThis.fetch = simulator.fetch;
+  const { ctx, tools, saved } = harness();
+  apply(ctx, Config({}));
+
+  const browser = await execute(tools, "exe_browser", { device: "lab", action: "screenshot" });
+  assert.ok(browser.attachment);
+  assert.equal(render(tools, "exe_browser", { device: "lab", action: "screenshot" }, browser)[0]?.type, "image");
+
+  const desktop = await execute(tools, "exe_computer", { device: "lab", action: "screenshot" });
+  assert.ok(desktop.attachment);
+  assert.equal(render(tools, "exe_computer", { device: "lab", action: "screenshot" }, desktop)[0]?.type, "image");
+  assert.equal(saved.length, 2);
+
+  const diag = await execute(tools, "exe_diagnostics", { device: "lab" });
+  assert.equal((diag.diagnostics as { shell: { status: string } }).shell.status, "ready");
 });

@@ -169,6 +169,24 @@ async function main() {
     );
     assert.equal(full.output.stdout.length, 2_000_000, "two megabytes survive the device's own seal");
 
+    // Native `view_image` reads whitelisted formats by magic number without shell quoting.
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const pngPath = join(configDir, "dot.png");
+    writeFileSync(pngPath, Buffer.from(png, "base64"));
+    const viewed = await browser.call(base, deviceAddress, "view_image", { path: pngPath });
+    const viewedResult = await settle(viewed.call.call_id);
+    assert.equal(viewedResult.opened.ok, true);
+    assert.equal(viewedResult.opened.output.tool, "view_image");
+    assert.equal(viewedResult.opened.output.media_type, "image/png");
+    assert.equal(viewedResult.opened.output.data, png);
+
+    // Non-invasive `diagnostics` verifies shell and reports browser/desktop status.
+    const diag = await browser.call(base, deviceAddress, "diagnostics", {});
+    const diagResult = await settle(diag.call.call_id);
+    assert.equal(diagResult.opened.ok, true);
+    assert.equal(diagResult.opened.output.tool, "diagnostics");
+    assert.equal(diagResult.opened.output.shell.status, "ready");
+
     // The retired demo verbs are gone from the client, not just from the console.
     const retired = await browser.call(base, deviceAddress, "sysinfo", {});
     const retiredResult = await settle(retired.call.call_id);

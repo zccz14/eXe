@@ -1,10 +1,10 @@
 // Reading what a device answered.
 //
 // The device's reply is the same JSON document the eXe CLI and the MCP server
-// consume: `{ ok, output: { tool, exit_code, stdout, stderr }, code?, error? }`.
-// A result too big for one row arrives as an attachment instead — and that
-// attachment is the whole document, not a stream of stdout, so it has to be
-// parsed rather than treated as text.
+// consume: `{ ok, output: { tool, ... }, code?, error? }`. A result too big
+// for one row arrives as an attachment instead — and that attachment is the
+// whole document, not a stream of stdout, so it has to be parsed rather than
+// treated as text.
 import type { Outcome } from "./relay.ts";
 
 /** One device's line in the devices tool, exactly as rendered. */
@@ -32,7 +32,7 @@ export function whole(outcome: Outcome): Record<string, unknown> {
   return isRecord(outcome.answer) ? outcome.answer : {};
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -69,23 +69,35 @@ export function shellAnswer(device: string, command: string, outcome: Outcome): 
   return answer;
 }
 
-/** The device's stdout as one line of base64, or a reason it cannot be used. */
-export function imageBase64(device: string, path: string, outcome: Outcome): string {
+/** The device's image base64 from `view_image` (or screenshot actions), or a reason it cannot be used. */
+export function imageBase64(device: string, label: string, outcome: Outcome): string {
   const body = whole(outcome);
+  if (body.ok === false) {
+    const reason = text(body.error) || "the device could not read the image";
+    throw new Error(`${device}: ${reason}`);
+  }
   const output = isRecord(body.output) ? body.output : {};
-  const base64 = text(output.stdout).split(/\s+/).join("");
-  // A preview of base64 is still base64 — short, and pretending to be a picture.
   if (output.truncated === true) {
     const failure = isRecord(body.blob) ? text(body.blob.error) : "";
     throw new Error(
-      `${device}: ${path} did not arrive whole — the device had to cut the answer to a preview` +
+      `${device}: ${label} did not arrive whole — the device had to cut the answer to a preview` +
         `${failure.length > 0 ? ` (${failure})` : ""}. Downscale it on the device first.`,
     );
   }
+  const base64 = text(output.data).split(/\s+/).join("");
   if (base64.length === 0) {
-    throw new Error(`${device}: nothing came back for ${path} — not a file, or base64 is missing there`);
+    throw new Error(`${device}: nothing came back for ${label}`);
   }
   return base64;
+}
+
+/** Extracts the output object from a non-shell tool (`browser_control`, `computer_use`, `diagnostics`). */
+export function toolOutput(device: string, outcome: Outcome): Record<string, unknown> {
+  const body = whole(outcome);
+  if (body.ok === false) {
+    throw new Error(`${device}: ${text(body.error) || "device action failed"}`);
+  }
+  return isRecord(body.output) ? body.output : {};
 }
 
 function trimmed(value: string): string {

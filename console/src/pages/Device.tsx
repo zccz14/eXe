@@ -8,8 +8,39 @@ import { localCalls, newCallId, openAttachment, openSealed, rememberResult, seal
 import { statusCopy, useCopy } from "../i18n";
 import { Badge, Button, Card, Input, Stat } from "../ui";
 
-/** The device has exactly one verb; the name is still a field because the wire carries it. */
 const DEFAULT_TOOL = "shell";
+
+const TOOL_PRESETS: ReadonlyArray<{ name: string; args: string }> = [
+  { name: "shell", args: '{"command":"uname -a"}' },
+  { name: "diagnostics", args: "{}" },
+  { name: "view_image", args: '{"path":"/tmp/screenshot.png"}' },
+  { name: "browser_control", args: '{"action":"screenshot"}' },
+  { name: "computer_use", args: '{"action":"screenshot"}' },
+];
+
+/** Extracts an inline base64 image preview from view_image or screenshot outputs. */
+function imagePreview(value: unknown): { src: string; mediaType: string } | null {
+  if (typeof value !== "object" || value === null) return null;
+  const output = (value as { output?: unknown }).output;
+  if (typeof output !== "object" || output === null) return null;
+  const record = output as { tool?: unknown; data?: unknown; media_type?: unknown; truncated?: unknown };
+  if (record.truncated === true || typeof record.data !== "string" || record.data.length === 0) return null;
+  if (record.tool !== "view_image" && record.tool !== "browser_control" && record.tool !== "computer_use") return null;
+  const mediaType = typeof record.media_type === "string" ? record.media_type : "image/png";
+  return { src: `data:${mediaType};base64,${record.data}`, mediaType };
+}
+
+/** Formats result JSON without dumping megabytes of raw base64 into <pre>. */
+function formatResult(value: unknown): string {
+  if (typeof value === "object" && value !== null) {
+    const copy = structuredClone(value) as { output?: { data?: unknown } };
+    if (typeof copy.output?.data === "string" && copy.output.data.length > 256) {
+      copy.output.data = `<base64 ${copy.output.data.length} chars>`;
+    }
+    return JSON.stringify(copy, null, 2);
+  }
+  return JSON.stringify(value, null, 2);
+}
 
 /** The size of the attachment a result points at, or null when it is inline. */
 function attachmentBytes(value: unknown): number | null {
@@ -23,11 +54,25 @@ function attachmentBytes(value: unknown): number | null {
 function statusTone(status: CallView["status"]): "muted" | "ok" | "warn" | "bad" {
   if (status === "succeeded") return "ok";
   if (status === "failed") return "bad";
-  // `lost` is not a failure we witnessed: the process that took the call went
-  // away, so nobody knows what happened. It is flagged, not hidden.
   if (status === "lost") return "bad";
   if (status === "queued" || status === "received") return "warn";
   return "muted";
+}
+
+function ResultBlock({ value }: { value: unknown }) {
+  const preview = imagePreview(value);
+  return (
+    <div className="space-y-2">
+      {preview && (
+        <img
+          src={preview.src}
+          alt="device output"
+          className="max-h-96 max-w-full rounded-lg border border-border object-contain"
+        />
+      )}
+      <pre className="overflow-x-auto font-mono text-xs">{formatResult(value)}</pre>
+    </div>
+  );
 }
 
 export function DevicePage() {
@@ -70,10 +115,6 @@ export function DevicePage() {
     void localCalls().then(setLocal);
   }, [calls.data]);
 
-  /**
-   * Taking the result ends the call's life on the relay. This browser keeps its
-   * own copy first, then tells the relay it can forget the row.
-   */
   const keep = async (callId: string, value: unknown) => {
     await rememberResult(callId, value);
     await api(`/api/calls/${callId}/ack`, { method: "POST" }).catch(() => undefined);
@@ -89,8 +130,6 @@ export function DevicePage() {
       .then((value) => {
         if (cancelled) return;
         setPlaintext(value);
-        // A result with an attachment is only half-picked-up; the rest is one
-        // click away, so the row waits for that click (or the fallback sweep).
         if (attachmentBytes(value) === null && openCall) void keep(openCall, value);
       })
       .catch((openError: Error) => {
@@ -101,8 +140,6 @@ export function DevicePage() {
     };
   }, [detail.data]);
 
-  // A result too big for one row arrives as a reference; the bytes are fetched
-  // separately and opened with the same key that opens inline results.
   const loadAttachment = useMutation({
     mutationFn: async () => {
       if (!openCall || !detail.data?.result) throw new Error(t("attachment_failed"));
@@ -115,7 +152,6 @@ export function DevicePage() {
     },
   });
 
-  // Calls the relay has already forgotten because this browser picked them up.
   const relayIds = new Set((calls.data?.calls ?? []).map((call) => call.call_id));
   const archived = Object.values(local).filter((call) => call.result !== undefined && !relayIds.has(call.call_id));
 
@@ -152,7 +188,6 @@ export function DevicePage() {
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["calls", address] }),
   });
 
-  /** Local only: this browser stops listing the address; nothing on the device changes. */
   const forget = useMutation({
     mutationFn: () => bookRemove(address),
     onSuccess: () => {
@@ -212,14 +247,30 @@ export function DevicePage() {
       )}
 
       <Card className="space-y-3">
-        <div className="text-sm font-medium">{t("send_call")}</div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-sm font-medium">{t("send_call")}</div>
+          <div className="flex flex-wrap gap-1.5">
+            {TOOL_PRESETS.map((preset) => (
+              <Button
+                key={preset.name}
+                variant={tool === preset.name ? "outline" : "ghost"}
+                onClick={() => {
+                  setTool(preset.name);
+                  setArgsText(preset.args);
+                }}
+              >
+                <span className="font-mono text-xs">{preset.name}</span>
+              </Button>
+            ))}
+          </div>
+        </div>
         <div className="flex flex-col gap-2 sm:flex-row">
           <Input
             value={tool}
             onChange={(event) => setTool(event.target.value)}
             placeholder={DEFAULT_TOOL}
             aria-label={t("tool_name")}
-            className="font-mono text-xs sm:w-40"
+            className="font-mono text-xs sm:w-44"
           />
           <Input
             className="min-w-0 flex-1 font-mono text-xs"
@@ -267,10 +318,10 @@ export function DevicePage() {
                 <div className="space-y-2 rounded-lg bg-muted/50 p-3 text-xs">
                   <div className="font-mono break-all">{local[call.call_id]?.args ?? "—"}</div>
                   {detail.isLoading && <div className="text-muted-foreground">…</div>}
-                  {plaintext !== null && <pre className="overflow-x-auto font-mono text-xs">{JSON.stringify(plaintext, null, 2)}</pre>}
+                  {plaintext !== null && <ResultBlock value={plaintext} />}
                   {attachmentBytes(plaintext) !== null &&
                     (attachment !== null ? (
-                      <pre className="overflow-x-auto font-mono text-xs">{JSON.stringify(attachment, null, 2)}</pre>
+                      <ResultBlock value={attachment} />
                     ) : (
                       <div className="space-y-2">
                         <div className="text-muted-foreground">{t("attachment_hint")}</div>
@@ -293,7 +344,9 @@ export function DevicePage() {
                   <summary className="cursor-pointer font-mono">
                     {call.call_id.slice(0, 8)} · {call.name}
                   </summary>
-                  <pre className="mt-2 overflow-x-auto font-mono text-xs">{JSON.stringify(call.result, null, 2)}</pre>
+                  <div className="mt-2">
+                    <ResultBlock value={call.result} />
+                  </div>
                 </details>
               ))}
             </div>
