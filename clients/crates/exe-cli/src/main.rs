@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use exe::{config, lock, logs, mcp, run, service, update};
+use exe::{config, exec, lock, logs, mcp, run, service, update};
 use exe_core::protocol::request_headers;
 use exe_core::{parse_address, Identity};
 use std::io::IsTerminal;
@@ -499,6 +499,22 @@ async fn doctor() -> Result<()> {
         "service       {} ({})",
         service::state(),
         service::detect().label()
+    );
+    let diag = exec::diagnostics().await;
+    println!(
+        "shell         {} ({})",
+        diag["shell"]["status"].as_str().unwrap_or("unknown"),
+        diag["shell"]["detail"].as_str().unwrap_or("")
+    );
+    println!(
+        "browser       {} ({})",
+        diag["browser"]["status"].as_str().unwrap_or("unknown"),
+        diag["browser"]["detail"].as_str().unwrap_or("")
+    );
+    println!(
+        "desktop       {} ({})",
+        diag["desktop"]["status"].as_str().unwrap_or("unknown"),
+        diag["desktop"]["detail"].as_str().unwrap_or("")
     );
     Ok(())
 }

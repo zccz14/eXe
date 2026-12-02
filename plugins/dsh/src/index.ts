@@ -1,12 +1,13 @@
 /**
  * dsh-plugin-exe — a DeepSeek Harness bundle that puts the user's own devices
- * behind three model-facing tools.
+ * behind model-facing tools (`devices`, `bash`, `image`, `browser`, `computer`,
+ * `diagnostics`).
  *
  * eXe is an execution plane: a device runs the commands its `trust` list
  * accepts, and the relay in between only moves sealed bytes. This plugin is a
  * caller — the same role the `exe mcp` server plays — so a harness can operate
- * those devices without spawning a Rust binary, and pictures come back as
- * pictures rather than base64 in a text block.
+ * those devices without spawning a Rust binary, and pictures/screenshots come
+ * back as images rather than base64 in a text block.
  *
  * The key is never minted here: it is the caller key already on this machine
  * (`~/.config/exe/mcp.toml`), which is what the devices' trust lists name.
@@ -17,6 +18,7 @@ import type { Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import type { ContentBlock } from "@deepseek-ai/dsh-llm";
+type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 import type {} from "@deepseek-ai/dsh-attachment";
 import type { ImageAttachmentRef, ImageMediaType } from "@deepseek-ai/dsh-attachment";
 import { DEFAULT_ENDPOINTS, addressForDevice, resolveCaller, type Caller } from "./config.ts";
@@ -25,16 +27,11 @@ import { pingDevices } from "./ping.ts";
 import { registerExeRoutes, type WebServerLike } from "./routes.ts";
 import { createStateStore } from "./state.ts";
 import type { PingResult } from "./contract.ts";
-import { imageBase64, renderDevices, renderShell, shellAnswer, type DeviceRow } from "./answers.ts";
+import { imageBase64, renderDevices, renderShell, shellAnswer, toolOutput, type DeviceRow } from "./answers.ts";
 
 export const name = "dsh-plugin-exe";
 export const inject = ["tools"];
 
-/**
- * Configuration for the eXe caller. Everything a deployment may want to change
- * lives here, and nothing is hardcoded: which relay, which key, which devices,
- * and what the tools are called.
- */
 export const Config = Schema.object({
   endpoints: Schema.array(Schema.string())
     .description("Relay entry points, tried in order until one answers as an eXe relay.")
@@ -51,7 +48,7 @@ export const Config = Schema.object({
     .default({}),
   toolPrefix: Schema.string()
     .pattern(/^[A-Za-z][A-Za-z0-9_-]{0,40}$/)
-    .description("Prefix for the three tool names. Keep it: a harness flattens every server's tools into one table.")
+    .description("Prefix for the eXe tool names. Keep it: a harness flattens every server's tools into one table.")
     .default("exe"),
   defaultTimeoutSeconds: Schema.natural()
     .min(1)
@@ -67,17 +64,12 @@ export const Config = Schema.object({
 
 export type Config = ReturnType<typeof Config>;
 
-/** A shell path on the device, single-quoted: a quote in a name must not break out. */
-function shQuote(value: string): string {
-  return `'${value.replaceAll("'", `'\\''`)}'`;
-}
-
 function reason(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 /** The media type is read from the bytes, not the extension, exactly as the harness will verify. */
-function mediaTypeOf(bytes: Uint8Array, path: string, allowed: readonly ImageMediaType[]): ImageMediaType {
+function mediaTypeOf(bytes: Uint8Array, label: string, allowed: readonly ImageMediaType[]): ImageMediaType {
   const starts = (...signature: number[]): boolean => signature.every((byte, index) => bytes[index] === byte);
   let mediaType: ImageMediaType | undefined;
   if (starts(0x89, 0x50, 0x4e, 0x47)) mediaType = "image/png";
@@ -85,10 +77,10 @@ function mediaTypeOf(bytes: Uint8Array, path: string, allowed: readonly ImageMed
   else if (starts(0x47, 0x49, 0x46, 0x38)) mediaType = "image/gif";
   else if (starts(0x52, 0x49, 0x46, 0x46) && bytes[8] === 0x57 && bytes[9] === 0x45) mediaType = "image/webp";
   if (mediaType === undefined) {
-    throw new Error(`${path} is not a png, jpeg, webp or gif; read it with the shell tool if its bytes matter`);
+    throw new Error(`${label} is not a png, jpeg, webp or gif; read it with the shell tool if its bytes matter`);
   }
   if (!allowed.includes(mediaType)) {
-    throw new Error(`this harness accepts ${allowed.join(", ")}; ${path} is ${mediaType}`);
+    throw new Error(`this harness accepts ${allowed.join(", ")}; ${label} is ${mediaType}`);
   }
   return mediaType;
 }
@@ -104,9 +96,6 @@ export function apply(ctx: Context, config: Config): void {
     throw new Error(`toolPrefix must be letters, digits, \`_\` or \`-\` and start with a letter: ${JSON.stringify(config.toolPrefix)}`);
   }
 
-  // Resolved on first use, not at load: a harness starts this plugin at login,
-  // and a machine that has not run `exe mcp init` yet should read as one clear
-  // error from the tool, not as a harness that failed to boot.
   let resolved: Caller | undefined;
   let relay: Relay | undefined;
   const callerOf = (): Caller => (resolved ??= resolveCaller(config));
@@ -117,6 +106,36 @@ export function apply(ctx: Context, config: Config): void {
     }
     return relay;
   };
+
+  async function saveImageBytes(bytes: Uint8Array, label: string, fileName: string) {
+    const attachments = ctx.get("attachments");
+    if (attachments === undefined) {
+      throw new Error("this harness has no attachment service, so an image cannot be handed to the model");
+    }
+    const limits = attachments.imageLimits;
+    if (bytes.length > limits.maxImageBytes) {
+      throw new Error(
+        `${label} is ${bytes.length} bytes, past this harness's ${limits.maxImageBytes}-byte image limit: ` +
+          "downscale it on the device first.",
+      );
+    }
+    const mediaType = mediaTypeOf(bytes, label, limits.mediaTypes);
+    const ref = await attachments.saveImage({ data: bytes, mediaType, name: fileName });
+    return {
+      media_type: ref.mediaType,
+      bytes: ref.bytes,
+      width: ref.width,
+      height: ref.height,
+      attachment: {
+        attachmentId: ref.attachmentId,
+        mediaType: ref.mediaType,
+        bytes: ref.bytes,
+        width: ref.width,
+        height: ref.height,
+        ...(ref.name === undefined ? {} : { name: ref.name }),
+      },
+    };
+  }
 
   ctx.tools.register(
     defineTool({
@@ -259,15 +278,15 @@ export function apply(ctx: Context, config: Config): void {
       name: `${prefix}_image`,
       description:
         "Read an image file on a REMOTE device through eXe and return it as an image the model can see. " +
-        "Useful for screenshots: take one with the shell tool, then read it here. " +
-        "Only png, jpeg, webp and gif arrive; a file too large for this harness must be downscaled on the device first.",
+        "Uses the device's native `view_image` verb (works on macOS, Linux, and Windows). " +
+        "Only png, jpeg, webp and gif up to 4 MiB arrive; larger files must be downscaled on the device first.",
       parameters: {
         device: {
           type: "string",
           required: true,
           description: "Device label from the devices tool, or the device's address.",
         },
-        path: { type: "string", required: true, description: "Absolute path of a png, jpeg, webp or gif on the device." },
+        path: { type: "string", required: true, description: "Path of a png, jpeg, webp or gif on the device." },
       },
       output: {
         schema: {
@@ -297,65 +316,207 @@ export function apply(ctx: Context, config: Config): void {
       },
       isConcurrencySafe: () => true,
       async execute(args, exec) {
-        const attachments = ctx.get("attachments");
-        if (attachments === undefined) {
+        if (ctx.get("attachments") === undefined) {
           throw new Error("this harness has no attachment service, so an image cannot be handed to the model");
         }
         const caller = callerOf();
         const client = relayOf();
         const outcome = await client.call({
           device: addressForDevice(caller, args.device),
-          name: "shell",
-          // One round trip: the device base64s the file, and a result too big for
-          // one row travels whole as an attachment. `tr -d` keeps it on one line
-          // so the JSON string stays valid whatever the platform's base64 does.
-          args: { command: `base64 < ${shQuote(args.path)} | tr -d '\\n'`, timeout_seconds: 120 },
+          name: "view_image",
+          args: { path: args.path },
           ttlSeconds: Math.min(180, config.maxCallSeconds),
           signal: exec.signal,
         });
         const base64 = imageBase64(args.device, args.path, outcome);
         const bytes = new Uint8Array(Buffer.from(base64, "base64"));
-        const limits = attachments.imageLimits;
-        if (bytes.length > limits.maxImageBytes) {
-          throw new Error(
-            `${args.path} is ${bytes.length} bytes, past this harness's ${limits.maxImageBytes}-byte image limit: ` +
-              "downscale it on the device first.",
-          );
-        }
-        const mediaType = mediaTypeOf(bytes, args.path, limits.mediaTypes);
-        const ref = await attachments.saveImage({ data: bytes, mediaType, name: basename(args.path) });
-        // The canonical value is JSON; the reference rides along as plain data and
-        // is cast back to its durable shape for the image block.
-        return {
-          device: args.device,
-          path: args.path,
-          media_type: ref.mediaType,
-          bytes: ref.bytes,
-          width: ref.width,
-          height: ref.height,
-          attachment: {
-            attachmentId: ref.attachmentId,
-            mediaType: ref.mediaType,
-            bytes: ref.bytes,
-            width: ref.width,
-            height: ref.height,
-            ...(ref.name === undefined ? {} : { name: ref.name }),
-          },
-        };
+        const saved = await saveImageBytes(bytes, args.path, basename(args.path));
+        return { device: args.device, path: args.path, ...saved };
       },
     }),
   );
 
-  // The browser half (this package's `./client`) is a sidebar page: the caller's
-  // address — the string another device must trust — plus both device lists. It
-  // reads and writes through these two routes, which exist only where a web
-  // server does; a headless profile keeps the three tools and serves no page.
+  ctx.tools.register(
+    defineTool({
+      name: `${prefix}_browser`,
+      description:
+        "Control an isolated Chromium/Chrome/Edge browser on a REMOTE device through eXe. " +
+        "Supports `navigate`/`open` (with `url`), `evaluate` (with `text` JS expression), " +
+        "`click` (with CSS `selector`), `type` (with `selector` and `text`), and `screenshot`.",
+      parameters: {
+        device: {
+          type: "string",
+          required: true,
+          description: "Device label from the devices tool, or the device's address.",
+        },
+        action: {
+          type: "string",
+          required: true,
+          description: "Browser action: navigate, open, evaluate, click, type, or screenshot.",
+        },
+        url: { type: "string", description: "HTTP(S) URL for navigate/open." },
+        selector: { type: "string", description: "CSS selector for click/type." },
+        text: { type: "string", description: "JS expression for evaluate, or input text for type." },
+      },
+      output: {
+        schema: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            device: { type: "string", required: true },
+            action: { type: "string", required: true },
+            output: { type: "json" },
+            attachment: { type: "json" },
+          },
+        },
+        render: (_args, value): ContentBlock[] => {
+          if (value.attachment !== undefined) {
+            return [
+              { type: "image", attachment: value.attachment as unknown as ImageAttachmentRef },
+              { type: "text", text: `[${value.device}] browser ${value.action}` },
+            ];
+          }
+          return [{ type: "text", text: `[${value.device}] browser ${value.action}\n${JSON.stringify(value.output ?? {}, null, 2)}` }];
+        },
+      },
+      async execute(args, exec) {
+        const caller = callerOf();
+        const client = relayOf();
+        const payload: Record<string, unknown> = { action: args.action };
+        if (args.url !== undefined) payload.url = args.url;
+        if (args.selector !== undefined) payload.selector = args.selector;
+        if (args.text !== undefined) payload.text = args.text;
+        const outcome = await client.call({
+          device: addressForDevice(caller, args.device),
+          name: "browser_control",
+          args: payload,
+          ttlSeconds: Math.min(120, config.maxCallSeconds),
+          signal: exec.signal,
+        });
+        if (args.action === "screenshot" && ctx.get("attachments") !== undefined) {
+          const base64 = imageBase64(args.device, "browser screenshot", outcome);
+          const bytes = new Uint8Array(Buffer.from(base64, "base64"));
+          const saved = await saveImageBytes(bytes, "browser screenshot", "browser-screenshot.png");
+          return { device: args.device, action: args.action, attachment: saved.attachment };
+        }
+        return { device: args.device, action: args.action, output: toolOutput(args.device, outcome) as JsonValue };
+      },
+    }),
+  );
+
+  ctx.tools.register(
+    defineTool({
+      name: `${prefix}_computer`,
+      description:
+        "Perform a desktop action on a REMOTE device through eXe. " +
+        "Supports `move` and `click` (with `x`, `y`), `type` (with `text`), and `screenshot`.",
+      parameters: {
+        device: {
+          type: "string",
+          required: true,
+          description: "Device label from the devices tool, or the device's address.",
+        },
+        action: {
+          type: "string",
+          required: true,
+          description: "Desktop action: move, click, type, or screenshot.",
+        },
+        x: { type: "number", description: "Horizontal pixel coordinate for move/click." },
+        y: { type: "number", description: "Vertical pixel coordinate for move/click." },
+        text: { type: "string", description: "Text to type for type." },
+      },
+      output: {
+        schema: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            device: { type: "string", required: true },
+            action: { type: "string", required: true },
+            output: { type: "json" },
+            attachment: { type: "json" },
+          },
+        },
+        render: (_args, value): ContentBlock[] => {
+          if (value.attachment !== undefined) {
+            return [
+              { type: "image", attachment: value.attachment as unknown as ImageAttachmentRef },
+              { type: "text", text: `[${value.device}] computer ${value.action}` },
+            ];
+          }
+          return [{ type: "text", text: `[${value.device}] computer ${value.action}\n${JSON.stringify(value.output ?? {}, null, 2)}` }];
+        },
+      },
+      async execute(args, exec) {
+        const caller = callerOf();
+        const client = relayOf();
+        const payload: Record<string, unknown> = { action: args.action };
+        if (args.x !== undefined) payload.x = args.x;
+        if (args.y !== undefined) payload.y = args.y;
+        if (args.text !== undefined) payload.text = args.text;
+        const outcome = await client.call({
+          device: addressForDevice(caller, args.device),
+          name: "computer_use",
+          args: payload,
+          ttlSeconds: Math.min(config.defaultTimeoutSeconds + 60, config.maxCallSeconds),
+          signal: exec.signal,
+        });
+        if (args.action === "screenshot" && ctx.get("attachments") !== undefined) {
+          const base64 = imageBase64(args.device, "desktop screenshot", outcome);
+          const bytes = new Uint8Array(Buffer.from(base64, "base64"));
+          const saved = await saveImageBytes(bytes, "desktop screenshot", "desktop-screenshot.png");
+          return { device: args.device, action: args.action, attachment: saved.attachment };
+        }
+        return { device: args.device, action: args.action, output: toolOutput(args.device, outcome) as JsonValue };
+      },
+    }),
+  );
+
+  ctx.tools.register(
+    defineTool({
+      name: `${prefix}_diagnostics`,
+      description:
+        "Run a non-invasive capability check on a REMOTE device through eXe: runs a fixed echo command, " +
+        "checks whether a Chromium-family browser is installed, and reports display availability on Linux " +
+        "without launching a browser or clicking the desktop.",
+      parameters: {
+        device: {
+          type: "string",
+          required: true,
+          description: "Device label from the devices tool, or the device's address.",
+        },
+      },
+      output: {
+        schema: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            device: { type: "string", required: true },
+            diagnostics: { type: "json", required: true },
+          },
+        },
+        render: (_args, value): ContentBlock[] => [
+          { type: "text", text: `[${value.device}] diagnostics\n${JSON.stringify(value.diagnostics, null, 2)}` },
+        ],
+      },
+      isConcurrencySafe: () => true,
+      async execute(args, exec) {
+        const caller = callerOf();
+        const client = relayOf();
+        const outcome = await client.call({
+          device: addressForDevice(caller, args.device),
+          name: "diagnostics",
+          args: {},
+          ttlSeconds: Math.min(60, config.maxCallSeconds),
+          signal: exec.signal,
+        });
+        return { device: args.device, diagnostics: toolOutput(args.device, outcome) as JsonValue };
+      },
+    }),
+  );
+
   ctx.inject(["webServer"], (scoped) => {
     const webServer = (scoped as unknown as { webServer: WebServerLike }).webServer;
     const store = createStateStore(config);
-    // The ping is a real call: one `echo`, measured end to end. The relay's own
-    // opinion is probed first, so an offline device fails in milliseconds instead
-    // of waiting out the whole budget.
     const ping = async (labels?: string[]): Promise<PingResult[]> => {
       const caller = callerOf();
       const targets =

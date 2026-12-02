@@ -1,18 +1,18 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use exe_core::protocol::{request_headers, seal_blob, Event, ResultEnvelope};
 use exe_core::{unix_now, CallEnvelope, Identity};
 use futures_util::StreamExt;
-use tokio::sync::{Mutex, Notify};
-use tokio::task::JoinHandle;
+use tokio::sync::{watch, Mutex, Notify};
 use tracing::{info, warn};
 
+use crate::candidates::{self, Selector};
 use crate::config::{self, Config};
 use crate::update;
-
-type Tasks = Arc<Mutex<HashMap<String, JoinHandle<()>>>>;
 
 /// Delivery is at-least-once: a lost receipt makes the relay send the same
 /// `call_id` again. The envelope is remembered before it is uploaded, so a
@@ -25,12 +25,24 @@ const REMEMBERED_RESULTS: usize = 256;
 /// away, so the inline path never has to grow with the database.
 const INLINE_RESULT_BYTES: usize = 64 * 1024;
 
-/// A truncated answer still shows its head: most commands say what matters in
-/// the first screen, and a pointer with no preview forces a round trip to learn
-/// anything at all. stdout gets the room; stderr only needs to be enough to see
-/// the error.
+/// A truncated shell answer still shows its head: most commands say what
+/// matters in the first screen, and a pointer with no preview forces a round
+/// trip to learn anything at all. stdout gets the room; stderr only needs to be
+/// enough to see the error.
 const PREVIEW_BYTES: usize = 32 * 1024;
 const PREVIEW_STDERR_BYTES: usize = 8 * 1024;
+
+/// Liveness bounds for the relay SSE stream; the body itself stays unbounded.
+const STREAM_HEADERS_TIMEOUT: Duration = Duration::from_secs(60);
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const STREAM_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const BLOB_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Switch relay entries after this many consecutive failed reconnects, and
+/// re-check which entry is fastest this often while the stream is healthy.
+const FAILURES_BEFORE_SWITCH: u32 = 3;
+const REPROBE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 /// The first `limit` bytes of a string, never splitting a character.
 fn head(text: &str, limit: usize) -> &str {
@@ -44,29 +56,60 @@ fn head(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
-/// What the row says instead of the bytes: the outcome, the head of each stream,
-/// and a pointer. `blob` carries either the attachment's size or the reason
-/// there is none.
+/// What the row says instead of the bytes when a result exceeds the inline
+/// budget: the outcome, a compact preview, and the `blob` pointer (or upload
+/// error). Preserves non-shell tools' metadata (`media_type`, `action`, `bytes`)
+/// instead of pretending every large answer is a shell stream.
 fn summarise(full: &str, ok: bool, note: serde_json::Value) -> String {
     let value: serde_json::Value = serde_json::from_str(full).unwrap_or(serde_json::Value::Null);
     let output = value.get("output");
-    let stream = |field: &str| -> &str {
-        output
-            .and_then(|value| value.get(field))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
+    let tool = output
+        .and_then(|value| value.get("tool"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("shell");
+    let summary_output = match tool {
+        "shell" => {
+            let stream = |field: &str| -> &str {
+                output
+                    .and_then(|value| value.get(field))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+            };
+            serde_json::json!({
+                "tool": "shell",
+                "exit_code": output.and_then(|value| value.get("exit_code")).cloned().unwrap_or(serde_json::Value::Null),
+                "stdout": head(stream("stdout"), PREVIEW_BYTES),
+                "stderr": head(stream("stderr"), PREVIEW_STDERR_BYTES),
+                "truncated": true,
+                "stdout_bytes": stream("stdout").len(),
+                "stderr_bytes": stream("stderr").len(),
+            })
+        }
+        other => {
+            let mut map = serde_json::Map::new();
+            map.insert("tool".into(), serde_json::json!(other));
+            map.insert("truncated".into(), serde_json::json!(true));
+            if let Some(action) = output.and_then(|value| value.get("action")).cloned() {
+                map.insert("action".into(), action);
+            }
+            if let Some(media_type) = output.and_then(|value| value.get("media_type")).cloned() {
+                map.insert("media_type".into(), media_type);
+            }
+            if let Some(bytes) = output.and_then(|value| value.get("bytes")).cloned() {
+                map.insert("bytes".into(), bytes);
+            }
+            if let Some(data) = output
+                .and_then(|value| value.get("data"))
+                .and_then(serde_json::Value::as_str)
+            {
+                map.insert("data_bytes".into(), serde_json::json!(data.len()));
+            }
+            serde_json::Value::Object(map)
+        }
     };
     serde_json::json!({
         "ok": ok,
-        "output": {
-            "tool": output.and_then(|value| value.get("tool")).cloned().unwrap_or(serde_json::json!("shell")),
-            "exit_code": output.and_then(|value| value.get("exit_code")).cloned().unwrap_or(serde_json::Value::Null),
-            "stdout": head(stream("stdout"), PREVIEW_BYTES),
-            "stderr": head(stream("stderr"), PREVIEW_STDERR_BYTES),
-            "truncated": true,
-            "stdout_bytes": stream("stdout").len(),
-            "stderr_bytes": stream("stderr").len(),
-        },
+        "output": summary_output,
         "blob": note,
     })
     .to_string()
@@ -94,19 +137,60 @@ impl ResultCache {
     }
 }
 
+/// Retryable HTTP / transport failures: connection resets, timeouts, 408, 429,
+/// and 5xx. Permanent 4xx answers (e.g. 409 already settled, 403 rejected) stop
+/// retrying immediately.
+fn retryable_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || status.as_u16() == 408 || status.as_u16() == 429
+}
+
+fn retry_delay(attempt: u32) -> Duration {
+    let base = (1u64 << attempt.saturating_sub(1).min(5)).min(30) * 1000;
+    let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) * base / 1024;
+    Duration::from_millis((base + jitter).min(30_000))
+}
+
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
+}
+
 #[derive(Clone)]
 struct Client {
-    client: reqwest::Client,
-    cloud: String,
+    http: reqwest::Client,
+    stream_http: reqwest::Client,
+    selector: Arc<Selector>,
     identity: Identity,
-    /// Reloaded on SIGHUP so a new caller needs no restart.
+    /// Reloaded on SIGHUP and disk polling so a new caller needs no restart.
     trust: Arc<RwLock<Vec<String>>>,
     /// This process, not this device: a restart changes it. The relay uses it to
     /// tell "the process that took your call is gone" from "it is still working",
     /// and to refuse to re-deliver a call whose side effects may already exist.
     run_id: String,
-    tasks: Tasks,
+    /// Cancel handles for calls currently executing.
+    cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    /// Counts every in-flight execution and upload so upgrades wait for them.
+    active: Arc<AtomicUsize>,
     results: Arc<Mutex<ResultCache>>,
+}
+
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl ActiveGuard {
+    fn enter(active: &Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::SeqCst);
+        Self(active.clone())
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub async fn run(config: Config) -> Result<()> {
@@ -134,27 +218,29 @@ pub async fn run(config: Config) -> Result<()> {
     );
 
     let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .user_agent(concat!("exe/", env!("CARGO_PKG_VERSION")))
         .build()?;
+    let stream_http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(concat!("exe/", env!("CARGO_PKG_VERSION")))
+        .build()?;
+    let selector = Selector::new(endpoints.clone())?;
     let run_id = uuid::Uuid::now_v7().to_string();
-    let tasks: Tasks = Arc::default();
+    let cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>> = Arc::default();
+    let active = Arc::new(AtomicUsize::new(0));
     let results: Arc<Mutex<ResultCache>> = Arc::default();
 
     // The device keeps itself current without anyone visiting it: one signed
-    // check an hour, and an upgrade only while nothing is executing.
+    // check an hour, and an upgrade only while nothing is executing or uploading.
     if config.update.auto
         && std::env::var("EXE_UPDATE")
             .map(|value| value != "off")
             .unwrap_or(true)
     {
-        let interval = std::time::Duration::from_secs(config.update.interval_seconds.max(60));
-        let busy_tasks = tasks.clone();
-        let busy: update::Busy = Arc::new(move || {
-            busy_tasks
-                .try_lock()
-                .map(|running| !running.is_empty())
-                .unwrap_or(true)
-        });
+        let interval = Duration::from_secs(config.update.interval_seconds.max(60));
+        let busy_active = active.clone();
+        let busy: update::Busy = Arc::new(move || busy_active.load(Ordering::SeqCst) > 0);
         tokio::spawn(update::serve(
             http.clone(),
             endpoints.clone(),
@@ -164,8 +250,6 @@ pub async fn run(config: Config) -> Result<()> {
     }
 
     let trust: Arc<RwLock<Vec<String>>> = Arc::new(RwLock::new(config.trust.clone()));
-    // Adding a caller edits the file; the device re-reads it, re-registers, and
-    // reconnects. Restarting by hand was the step people skipped.
     let reload = Arc::new(Notify::new());
     #[cfg(unix)]
     {
@@ -192,10 +276,7 @@ pub async fn run(config: Config) -> Result<()> {
             }
         });
     }
-    // SIGHUP is the fast path; the file itself is the truth. A human may edit the
-    // list in an editor, a script may write it, another machine may drop it in —
-    // none of those send a signal, and "add the address and it works" has to hold
-    // on every platform, not just where a shell can send SIGHUP.
+    // SIGHUP is the fast path; the file itself is the truth.
     {
         let trust = trust.clone();
         let notify = reload.clone();
@@ -203,7 +284,7 @@ pub async fn run(config: Config) -> Result<()> {
             let path = config::config_path();
             let mut seen = stamp(&path);
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
                 let now = stamp(&path);
                 if now == seen {
                     continue;
@@ -225,85 +306,90 @@ pub async fn run(config: Config) -> Result<()> {
             }
         });
     }
-    let mut backoff = 1u64;
-    // `None` means "pick an endpoint again": at startup, and after anything that
-    // looks like the route rather than the request being the problem.
-    let mut current: Option<String> = None;
-    loop {
-        if current.is_none() {
-            current = probe(&http, &endpoints).await;
-            match current.as_deref() {
-                Some(base) => info!(endpoint = base, "chose the fastest relay endpoint"),
-                None => warn!("no relay endpoint answered; will keep trying"),
-            }
-        }
-        let Some(cloud) = current.clone() else {
-            tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
-            backoff = (backoff * 2).min(30);
-            continue;
-        };
-        let client = Client {
-            client: http.clone(),
-            cloud,
-            identity: identity.clone(),
-            trust: trust.clone(),
-            run_id: run_id.clone(),
-            tasks: tasks.clone(),
-            results: results.clone(),
-        };
-        if let Err(error) = client.register().await {
-            warn!(%error, "self-registration failed; will retry");
-            current = None;
-            backoff = (backoff * 2).min(30);
-        } else {
-            match client.listen(&reload).await {
-                // The relay closes a stream on purpose after fifteen minutes;
-                // that is a normal cycle, not a reason to change endpoints.
-                Ok(()) => backoff = 1,
-                Err(error) => {
-                    warn!(%error, "event stream ended; reconnecting");
-                    backoff = (backoff * 2).min(30);
-                    current = None;
-                }
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
-    }
-}
 
-/// Probes every endpoint at once and keeps the quickest one that is really an
-/// eXe relay. A captive portal that answers 200 with HTML is not an endpoint.
-async fn probe(http: &reqwest::Client, endpoints: &[String]) -> Option<String> {
-    let attempts = endpoints.iter().map(|base| async move {
-        let started = std::time::Instant::now();
-        let response = http
-            .get(format!("{base}/api/health"))
-            .timeout(std::time::Duration::from_secs(3))
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
+    // Periodic multi-entry re-probe: networks shift under a long-lived device.
+    {
+        let reprobe_http = http.clone();
+        let reprobe_selector = selector.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(REPROBE_INTERVAL).await;
+                candidates::rebalance(&reprobe_http, &reprobe_selector).await;
+            }
+        });
+    }
+
+    // Startup probe before first connection.
+    let mut probed = candidates::choose(&http, &selector).await.is_some();
+    let client = Client {
+        http: http.clone(),
+        stream_http,
+        selector: selector.clone(),
+        identity,
+        trust,
+        run_id,
+        cancels,
+        active,
+        results,
+    };
+
+    let mut failures = 0u32;
+    loop {
+        if !probed {
+            probed = candidates::choose(&http, &selector).await.is_some();
+            if !probed {
+                failures += 1;
+                tokio::time::sleep(retry_delay(failures)).await;
+                continue;
+            }
         }
-        let healthy = response
-            .json::<serde_json::Value>()
+        if let Err(error) = client.register().await {
+            warn!(%error, endpoint = selector.current().as_str(), "self-registration failed; will retry");
+            failures += 1;
+            if failures % FAILURES_BEFORE_SWITCH == 0 && selector.len() > 1 {
+                let next = selector.advance();
+                warn!(
+                    endpoint = next.as_str(),
+                    "could not register; failing over to the next relay endpoint"
+                );
+            }
+            if failures >= FAILURES_BEFORE_SWITCH * (selector.len() as u32) {
+                probed = false;
+            }
+            tokio::time::sleep(retry_delay(failures)).await;
+            continue;
+        }
+        match client
+            .listen(
+                &reload,
+                STREAM_HEADERS_TIMEOUT,
+                STREAM_IDLE_TIMEOUT,
+                STREAM_HEARTBEAT_TIMEOUT,
+            )
             .await
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("service")
-                    .and_then(|value| value.as_str())
-                    .map(|service| service == "exe")
-            })
-            .unwrap_or(false);
-        healthy.then(|| (started.elapsed(), base.clone()))
-    });
-    futures_util::future::join_all(attempts)
-        .await
-        .into_iter()
-        .flatten()
-        .min_by_key(|(elapsed, _)| *elapsed)
-        .map(|(_, base)| base)
+        {
+            // Normal stream rotation or intentional endpoint switch.
+            Ok(()) => {
+                failures = 0;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(error) => {
+                warn!(%error, endpoint = selector.current().as_str(), "event stream ended; reconnecting");
+                failures += 1;
+                if failures % FAILURES_BEFORE_SWITCH == 0 && selector.len() > 1 {
+                    let next = selector.advance();
+                    warn!(
+                        endpoint = next.as_str(),
+                        "could not keep event stream; failing over to the next relay endpoint"
+                    );
+                }
+                if failures >= FAILURES_BEFORE_SWITCH * (selector.len() as u32) {
+                    probed = false;
+                }
+                tokio::time::sleep(retry_delay(failures)).await;
+            }
+        }
+    }
 }
 
 fn signed(
@@ -321,16 +407,15 @@ fn signed(
 impl Client {
     /// The device announces itself with its own signature; there is no token.
     async fn register(&self) -> Result<()> {
+        let base = self.selector.current();
         let path = format!("/v1/devices/{}", self.identity.address());
         let request = signed(
-            self.client
-                .put(format!("{}{path}", self.cloud))
+            self.http
+                .put(format!("{base}{path}"))
+                .timeout(REQUEST_TIMEOUT)
                 .json(&serde_json::json!({
                     "platform": config::platform(),
                     "version": env!("CARGO_PKG_VERSION"),
-                    // The relay gets a copy of who this device trusts so it can
-                    // drop calls the device would refuse anyway. The copy can only
-                    // make it send less; this process still checks every call.
                     "trust": self.trust.read().map(|list| list.join(",")).unwrap_or_default(),
                     "run_id": self.run_id.as_str(),
                 })),
@@ -346,17 +431,25 @@ impl Client {
         Ok(())
     }
 
-    async fn listen(&self, reload: &Notify) -> Result<()> {
+    async fn listen(
+        &self,
+        reload: &Notify,
+        headers_timeout: Duration,
+        idle_timeout: Duration,
+        heartbeat_timeout: Duration,
+    ) -> Result<()> {
+        let base = self.selector.current();
+        let mut switch = self.selector.subscribe();
         let path = format!("/v1/devices/{}/stream", self.identity.address());
         let request = signed(
-            self.client.get(format!("{}{path}", self.cloud)),
+            self.stream_http.get(format!("{base}{path}")),
             &self.identity,
             "GET",
             &path,
         );
-        let response = request
-            .send()
+        let response = tokio::time::timeout(headers_timeout, request.send())
             .await
+            .context("event stream headers timeout")?
             .context("could not open the event stream")?;
         if !response.status().is_success() {
             bail!("event stream rejected with {}", response.status());
@@ -365,30 +458,51 @@ impl Client {
 
         let mut stream = response.bytes_stream();
         let mut buffer: Vec<u8> = Vec::with_capacity(8192);
+        let mut last_event = Instant::now();
         loop {
             tokio::select! {
-                // Re-register in place. The stream says nothing about who is
-                // trusted, so there is no reason to drop it — and dropping it
-                // would leave a window where the relay still holds the old copy
-                // and refuses the address that was just added.
+                switched = switch.changed() => {
+                    if switched.is_err() {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                    info!(
+                        endpoint = self.selector.current().as_str(),
+                        "relay endpoint switched; reopening the event stream"
+                    );
+                    return Ok(());
+                }
                 _ = reload.notified() => {
                     match self.register().await {
                         Ok(()) => info!("re-registered with the new trust list"),
                         Err(error) => warn!(%error, "re-registering after a trust change failed"),
                     }
                 }
-                chunk = stream.next() => {
+                chunk = tokio::time::timeout(idle_timeout, stream.next()) => {
+                    let chunk = chunk.context("event stream idle timeout")?;
                     let Some(chunk) = chunk else { return Ok(()) };
                     let chunk = chunk.context("event stream failed")?;
                     buffer.extend_from_slice(&chunk);
-                    while let Some(position) = find_frame_end(&buffer) {
-                        let frame: Vec<u8> = buffer.drain(..position + 2).collect();
-                        if let Some((event, data)) = parse_frame(&frame[..position]) {
+                    while let Some((position, width)) = find_frame_end(&buffer) {
+                        let frame: Vec<u8> = buffer.drain(..position + width).collect();
+                        let raw = &frame[..position];
+                        // Application events carry `event:`; comments alone do not refresh liveness.
+                        if std::str::from_utf8(raw)
+                            .ok()
+                            .is_some_and(|text| text.lines().any(|line| line.starts_with("event:")))
+                        {
+                            last_event = Instant::now();
+                        }
+                        if let Some((event, data)) = parse_frame(raw) {
                             if let Some(event) = Event::parse(&event, &data) {
                                 self.handle(event).await;
                             }
                         }
                     }
+                    ensure!(
+                        last_event.elapsed() < heartbeat_timeout,
+                        "event stream heartbeat timeout"
+                    );
                 }
             }
         }
@@ -398,13 +512,10 @@ impl Client {
         match event {
             Event::Hello | Event::Heartbeat => {}
             Event::Cancel(call_id) => {
-                let mut tasks = self.tasks.lock().await;
-                if let Some(task) = tasks.remove(&call_id) {
-                    task.abort();
-                    info!(
-                        call = call_id.as_str(),
-                        "execution cancelled by the console"
-                    );
+                let cancels = self.cancels.lock().await;
+                if let Some(sender) = cancels.get(&call_id) {
+                    let _ = sender.send(true);
+                    info!(call = call_id.as_str(), "cancellation signalled");
                 }
             }
             Event::Call(call) => {
@@ -417,12 +528,22 @@ impl Client {
                     warn!(call = call.call_id.as_str(), %error, "rejected a call that failed verification");
                     return;
                 }
-                let mut tasks = self.tasks.lock().await;
-                if tasks.contains_key(&call.call_id) {
+                let mut cancels = self.cancels.lock().await;
+                if cancels.contains_key(&call.call_id) {
+                    // The call is still running, so the relay may have lost our
+                    // original receipt: confirm delivery again without re-running.
                     info!(
                         call = call.call_id.as_str(),
-                        "already executing; duplicate delivery ignored"
+                        "already executing; re-sending receipt for duplicate delivery"
                     );
+                    let client = self.clone();
+                    let call_id = call.call_id.clone();
+                    let expires_at = call.expires_at;
+                    let guard = ActiveGuard::enter(&self.active);
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        client.send_receipt(&call_id, expires_at).await;
+                    });
                     return;
                 }
                 if self.results.lock().await.get(&call.call_id).is_some() {
@@ -431,24 +552,119 @@ impl Client {
                         "duplicate delivery; replaying the stored result"
                     );
                     let client = self.clone();
-                    tokio::spawn(async move { client.replay(&call).await });
+                    let guard = ActiveGuard::enter(&self.active);
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        client.replay(&call).await;
+                    });
                     return;
                 }
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                cancels.insert(call.call_id.clone(), cancel_tx);
+                drop(cancels);
+
                 let client = self.clone();
                 let call_id = call.call_id.clone();
-                let running = self.tasks.clone();
-                let closing = call_id.clone();
-                let handle = tokio::spawn(async move {
-                    client.execute(call).await;
-                    running.lock().await.remove(&closing);
+                let guard = ActiveGuard::enter(&self.active);
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    client.execute(call, cancel_rx).await;
+                    client.cancels.lock().await.remove(&call_id);
                 });
-                tasks.insert(call_id, handle);
             }
         }
     }
 
-    /// Uploads the sealed outcome as an attachment. The relay stores opaque
-    /// bytes; the console is the only party that can open them.
+    /// Sends one device request with exponential backoff until confirmed, the
+    /// call expires, or the relay returns a permanent 4xx refusal. Re-reads
+    /// `selector.current()` on every attempt so retries follow endpoint switches.
+    async fn send_until_confirmed(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        payload: Option<(&str, Vec<u8>)>,
+        timeout: Duration,
+        expires_at: u64,
+        label: &str,
+    ) -> Result<()> {
+        let mut attempts = 0u32;
+        loop {
+            let base = self.selector.current();
+            let mut builder = self
+                .http
+                .request(method.clone(), format!("{base}{path}"))
+                .timeout(timeout);
+            if let Some((content_type, ref bytes)) = payload {
+                builder = builder
+                    .header("content-type", content_type)
+                    .body(bytes.clone());
+            }
+            let request = signed(builder, &self.identity, method.as_str(), path);
+            let outcome = request.send().await;
+            match outcome {
+                Ok(response) if response.status().is_success() => return Ok(()),
+                Ok(response) if retryable_status(response.status()) => {
+                    attempts += 1;
+                    let delay = retry_after(&response).unwrap_or_else(|| retry_delay(attempts));
+                    if unix_now() >= expires_at.saturating_add(60) {
+                        bail!(
+                            "{label} expired after {attempts} attempts (last status {})",
+                            response.status()
+                        );
+                    }
+                    warn!(
+                        label,
+                        status = %response.status(),
+                        attempt = attempts,
+                        delay_ms = delay.as_millis() as u64,
+                        "retrying relay request"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Ok(response) => {
+                    bail!("{label} rejected with {}", response.status());
+                }
+                Err(error) => {
+                    attempts += 1;
+                    if unix_now() >= expires_at.saturating_add(60) {
+                        bail!("{label} failed after {attempts} attempts: {error}");
+                    }
+                    let delay = retry_delay(attempts);
+                    warn!(
+                        label,
+                        %error,
+                        attempt = attempts,
+                        delay_ms = delay.as_millis() as u64,
+                        "retrying relay request after transport error"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+
+    async fn send_receipt(&self, call_id: &str, expires_at: u64) {
+        let path = format!(
+            "/v1/devices/{}/calls/{call_id}/received",
+            self.identity.address()
+        );
+        if let Err(error) = self
+            .send_until_confirmed(
+                reqwest::Method::POST,
+                &path,
+                None,
+                REQUEST_TIMEOUT,
+                expires_at,
+                "receipt",
+            )
+            .await
+        {
+            warn!(call = call_id, %error, "receipt delivery stopped");
+        }
+    }
+
+    /// Uploads the sealed outcome as an attachment with retries on transient
+    /// errors. The relay stores opaque bytes; only the caller can open them.
     async fn upload_blob(
         &self,
         call: &CallEnvelope,
@@ -456,25 +672,22 @@ impl Client {
         issued_at: u64,
     ) -> Result<usize> {
         let sealed = seal_blob(call, plaintext, issued_at)?;
+        let len = sealed.len();
         let path = format!(
             "/v1/devices/{}/calls/{}/blob",
             self.identity.address(),
             call.call_id
         );
-        let request = signed(
-            self.client
-                .put(format!("{}{path}", self.cloud))
-                .header("content-type", "application/octet-stream")
-                .body(sealed.clone()),
-            &self.identity,
-            "PUT",
+        self.send_until_confirmed(
+            reqwest::Method::PUT,
             &path,
-        );
-        let response = request.send().await.context("could not reach the relay")?;
-        if !response.status().is_success() {
-            bail!("relay refused the attachment with {}", response.status());
-        }
-        Ok(sealed.len())
+            Some(("application/octet-stream", sealed)),
+            BLOB_UPLOAD_TIMEOUT,
+            call.expires_at,
+            "attachment upload",
+        )
+        .await?;
+        Ok(len)
     }
 
     async fn replay(&self, call: &CallEnvelope) {
@@ -486,42 +699,35 @@ impl Client {
             self.identity.address(),
             call.call_id
         );
-        let request = signed(
-            self.client
-                .post(format!("{}{path}", self.cloud))
-                .body(envelope),
-            &self.identity,
-            "POST",
-            &path,
-        );
-        match request
-            .header("content-type", "application/json")
-            .send()
+        match self
+            .send_until_confirmed(
+                reqwest::Method::POST,
+                &path,
+                Some(("application/json", envelope.into_bytes())),
+                REQUEST_TIMEOUT,
+                call.expires_at,
+                "replayed result",
+            )
             .await
         {
-            Ok(response) if response.status().is_success() => {
-                info!(call = call.call_id.as_str(), "stored result re-delivered")
-            }
-            Ok(response) => {
-                warn!(call = call.call_id.as_str(), status = %response.status(), "replayed result rejected")
-            }
-            Err(error) => warn!(call = call.call_id.as_str(), %error, "replayed result failed"),
+            Ok(()) => info!(call = call.call_id.as_str(), "stored result re-delivered"),
+            Err(error) => warn!(call = call.call_id.as_str(), %error, "replayed result stopped"),
         }
     }
 
-    async fn execute(&self, call: CallEnvelope) {
-        let base = format!(
-            "/v1/devices/{}/calls/{}",
-            self.identity.address(),
-            call.call_id
-        );
-        let receipt = signed(
-            self.client.post(format!("{}{base}/received", self.cloud)),
-            &self.identity,
-            "POST",
-            &format!("{base}/received"),
-        );
-        let _ = receipt.send().await;
+    async fn execute(&self, call: CallEnvelope, mut cancel: watch::Receiver<bool>) {
+        // Send receipt asynchronously with retries so slow networks never stall
+        // tool startup, while keeping the upload inside the upgrade drain window.
+        {
+            let client = self.clone();
+            let call_id = call.call_id.clone();
+            let expires_at = call.expires_at;
+            let guard = ActiveGuard::enter(&self.active);
+            tokio::spawn(async move {
+                let _guard = guard;
+                client.send_receipt(&call_id, expires_at).await;
+            });
+        }
 
         let sealed = match call.open(&self.identity) {
             Ok(sealed) => sealed,
@@ -535,17 +741,13 @@ impl Client {
             tool = sealed.name.as_str(),
             "executing"
         );
-        let full = crate::exec::execute(&sealed.name, &sealed.args, call.expires_at).await;
+        let full =
+            crate::exec::execute(&sealed.name, &sealed.args, call.expires_at, &mut cancel).await;
         let ok = serde_json::from_str::<serde_json::Value>(&full)
             .ok()
             .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
             .unwrap_or(false);
-        // Too big for one row: seal it as an attachment, upload it, and let the
-        // row carry the pointer. A failed upload is still answered — truncated,
-        // and with the reason — because silence is worse than a short answer.
-        // One timestamp for the whole answer. The attachment's AAD and the result
-        // envelope's AAD must agree, and an upload can take seconds — asking the
-        // clock twice is how a slow upload becomes an undecryptable result.
+        // One timestamp for the whole answer so attachment and envelope AAD agree.
         let issued_at = unix_now();
         let plaintext = if full.len() > INLINE_RESULT_BYTES {
             match self.upload_blob(&call, full.as_bytes(), issued_at).await {
@@ -576,33 +778,30 @@ impl Client {
                 return;
             }
         };
-        // Remember before uploading: a crash between here and the POST must not
-        // turn a re-delivery into a second execution.
+        // Remember before uploading: a re-delivery must never trigger a second execution.
         self.results
             .lock()
             .await
             .insert(call.call_id.clone(), body.clone());
 
-        let request = signed(
-            self.client
-                .post(format!("{}{base}/result", self.cloud))
-                .body(body),
-            &self.identity,
-            "POST",
-            &format!("{base}/result"),
+        let path = format!(
+            "/v1/devices/{}/calls/{}/result",
+            self.identity.address(),
+            call.call_id
         );
-        match request
-            .header("content-type", "application/json")
-            .send()
+        match self
+            .send_until_confirmed(
+                reqwest::Method::POST,
+                &path,
+                Some(("application/json", body.into_bytes())),
+                REQUEST_TIMEOUT,
+                call.expires_at,
+                "result upload",
+            )
             .await
         {
-            Ok(response) if response.status().is_success() => {
-                info!(call = call.call_id.as_str(), "result delivered")
-            }
-            Ok(response) => {
-                warn!(call = call.call_id.as_str(), status = %response.status(), "result rejected")
-            }
-            Err(error) => warn!(call = call.call_id.as_str(), %error, "result upload failed"),
+            Ok(()) => info!(call = call.call_id.as_str(), "result delivered"),
+            Err(error) => warn!(call = call.call_id.as_str(), %error, "result upload stopped"),
         }
     }
 }
@@ -619,8 +818,16 @@ fn stamp(path: &std::path::Path) -> Option<(u128, u64)> {
     Some((mtime, meta.len()))
 }
 
-fn find_frame_end(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(2).position(|pair| pair == b"\n\n")
+fn find_frame_end(buffer: &[u8]) -> Option<(usize, usize)> {
+    (0..buffer.len()).find_map(|i| {
+        if buffer[i..].starts_with(b"\n\n") {
+            Some((i, 2))
+        } else if buffer[i..].starts_with(b"\r\n\r\n") {
+            Some((i, 4))
+        } else {
+            None
+        }
+    })
 }
 
 fn parse_frame(frame: &[u8]) -> Option<(String, String)> {
@@ -638,4 +845,279 @@ fn parse_frame(frame: &[u8]) -> Option<(String, String)> {
         }
     }
     Some((event, data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, Bytes};
+    use axum::extract::Path as AxumPath;
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use futures_util::stream;
+    use serde_json::{json, Value};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+
+    fn make_client(endpoint: String, device: Identity, caller_addr: String) -> Client {
+        Client {
+            http: reqwest::Client::new(),
+            stream_http: reqwest::Client::new(),
+            selector: Selector::new(vec![endpoint]).unwrap(),
+            identity: device,
+            trust: Arc::new(RwLock::new(vec![caller_addr])),
+            run_id: "test-run-id".into(),
+            cancels: Arc::default(),
+            active: Arc::new(AtomicUsize::new(0)),
+            results: Arc::default(),
+        }
+    }
+
+    fn build_call(
+        caller: &Identity,
+        device: &Identity,
+        call_id: &str,
+        name: &str,
+        args: Value,
+    ) -> CallEnvelope {
+        let now = unix_now();
+        let plaintext =
+            serde_json::to_vec(&json!({ "name": name, "args": args.to_string() })).unwrap();
+        CallEnvelope::build(
+            caller,
+            &device.address(),
+            call_id,
+            &plaintext,
+            now,
+            now + 120,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn summarise_preserves_non_shell_tool_metadata() {
+        let full = json!({
+            "ok": true,
+            "output": {
+                "tool": "view_image",
+                "media_type": "image/png",
+                "bytes": 123456,
+                "data": "AAAA"
+            }
+        })
+        .to_string();
+        let summary: Value =
+            serde_json::from_str(&summarise(&full, true, json!({ "bytes": 99999 }))).unwrap();
+        assert_eq!(summary["ok"], true);
+        assert_eq!(summary["output"]["tool"], "view_image");
+        assert_eq!(summary["output"]["media_type"], "image/png");
+        assert_eq!(summary["output"]["bytes"], 123456);
+        assert_eq!(summary["output"]["data_bytes"], 4);
+        assert_eq!(summary["output"]["truncated"], true);
+        assert_eq!(summary["blob"]["bytes"], 99999);
+    }
+
+    #[test]
+    fn frame_boundaries_accept_lf_and_crlf() {
+        assert_eq!(find_frame_end(b"event: a\r\n\r\nrest"), Some((8, 4)));
+        assert_eq!(find_frame_end(b"event: a\n\nrest"), Some((8, 2)));
+    }
+
+    #[tokio::test]
+    async fn cancel_event_terminates_running_call_and_submits_signed_failure_result() {
+        let caller = Identity::generate();
+        let device = Identity::generate();
+        let call = build_call(
+            &caller,
+            &device,
+            "cancel-1",
+            "shell",
+            json!({ "command": "sleep 30", "timeout_seconds": 60 }),
+        );
+        let sse = format!(
+            "event: call\ndata: {}\n\nevent: cancel\ndata: {}\n\n",
+            serde_json::to_string(&call).unwrap(),
+            json!({ "call_id": "cancel-1" })
+        );
+        let (res_tx, mut res_rx) = mpsc::unbounded_channel::<ResultEnvelope>();
+        let (rcpt_tx, mut rcpt_rx) = mpsc::unbounded_channel::<String>();
+        let app = Router::new()
+            .route(
+                "/v1/devices/{addr}/stream",
+                get(move || {
+                    let sse = sse.clone();
+                    async move { ([("content-type", "text/event-stream")], sse) }
+                }),
+            )
+            .route(
+                "/v1/devices/{addr}/calls/{id}/received",
+                post(move |AxumPath((_addr, id)): AxumPath<(String, String)>| {
+                    let rcpt_tx = rcpt_tx.clone();
+                    async move {
+                        let _ = rcpt_tx.send(id);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/v1/devices/{addr}/calls/{id}/result",
+                post(move |Json(env): Json<ResultEnvelope>| {
+                    let res_tx = res_tx.clone();
+                    async move {
+                        let _ = res_tx.send(env);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = make_client(url, device.clone(), caller.address());
+        let reload = Notify::new();
+        client
+            .listen(
+                &reload,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), rcpt_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            "cancel-1"
+        );
+        let result_env = tokio::time::timeout(Duration::from_secs(5), res_rx.recv())
+            .await
+            .expect("cancelled call must still submit a signed result")
+            .unwrap();
+        assert!(!result_env.ok);
+        result_env.verify(&device.address()).unwrap();
+        let opened: Value =
+            serde_json::from_slice(&result_env.open(&caller, &call).unwrap()).unwrap();
+        assert_eq!(opened["ok"], false);
+        assert_eq!(opened["code"], "cancelled");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn result_upload_retries_transient_503_without_re_executing() {
+        let caller = Identity::generate();
+        let device = Identity::generate();
+        let call = build_call(
+            &caller,
+            &device,
+            "retry-1",
+            "shell",
+            json!({ "command": "printf once" }),
+        );
+        let sse = format!(
+            "event: call\ndata: {}\n\n",
+            serde_json::to_string(&call).unwrap()
+        );
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<ResultEnvelope>();
+        let app = Router::new()
+            .route(
+                "/v1/devices/{addr}/stream",
+                get(move || {
+                    let sse = sse.clone();
+                    async move { ([("content-type", "text/event-stream")], sse) }
+                }),
+            )
+            .route(
+                "/v1/devices/{addr}/calls/{id}/received",
+                post(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/v1/devices/{addr}/calls/{id}/result",
+                post({
+                    let attempts = attempts.clone();
+                    move |Json(env): Json<ResultEnvelope>| {
+                        let attempts = attempts.clone();
+                        let done_tx = done_tx.clone();
+                        async move {
+                            let n = attempts.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "0")])
+                            } else {
+                                let _ = done_tx.send(env);
+                                (StatusCode::NO_CONTENT, [("retry-after", "0")])
+                            }
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = make_client(url, device.clone(), caller.address());
+        let reload = Notify::new();
+        client
+            .listen(
+                &reload,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+
+        let env = tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+            .await
+            .expect("retried upload should succeed")
+            .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let opened: Value = serde_json::from_slice(&env.open(&caller, &call).unwrap()).unwrap();
+        assert_eq!(opened["output"]["stdout"], "once");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn comment_only_stream_triggers_heartbeat_timeout() {
+        let caller = Identity::generate();
+        let device = Identity::generate();
+        let app = Router::new().route(
+            "/v1/devices/{addr}/stream",
+            get(|| async {
+                let comments = stream::unfold((), |_| async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Some((
+                        Ok::<_, std::convert::Infallible>(Bytes::from_static(b":\n\n")),
+                        (),
+                    ))
+                });
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(comments))
+                    .unwrap()
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = make_client(url, device, caller.address());
+        let reload = Notify::new();
+        let error = client
+            .listen(
+                &reload,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_millis(300),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("heartbeat timeout"), "{error:#}");
+        server.abort();
+    }
 }

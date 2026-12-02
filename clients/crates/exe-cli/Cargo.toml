@@ -12,17 +12,32 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 exe-core = { path = "../exe-core" }
-futures-util = "0.3"
+futures-util.workspace = true
 hex.workspace = true
+process-wrap.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# process-wrap's JobObject wrapper re-applies creation flags from its own
+# CreationFlags wrapper, so the flag type must come from the same windows crate.
+windows = { version = "0.62.2", features = ["Win32_System_Threading"] }
+
+[dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
+sysinfo = { version = "0.38", default-features = false, features = ["system"] }
+tempfile = "3"
+tokio = { version = "1", features = ["net", "sync"] }

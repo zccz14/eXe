@@ -227,12 +227,18 @@ lost        被一个已经死掉的进程接手过，结果未知（不重投�
 
 eXe 不做审计、不做归档，也不替任何一方留档：要留历史，双方各自保存。
 
-## 7. 执行限额
+## 7. 执行动词与限额
 
-没有本地许可这一层：签名来自 `trust` 里的地址，设备就执行。设备只有**一个动词**
-`shell`：`args` 里的 `command` 交给平台自己的 shell（Unix 是 `sh -c`，Windows 是
-`cmd /C`）。没有工具注册表——报文里的 `name` 仍然保留，但它对云端不透明，
-将来接别的执行器（浏览器、桌面）也不必改线格式。
+没有本地许可这一层：签名来自 `trust` 里的地址，设备就执行。所有动词都在加密载荷内
+（`{ "name", "args" }`），中继完全不可见：
+
+| 动词 | 能力 | 参数与说明 |
+|---|---|---|
+| `shell` | 平台 shell（Unix `sh -c` / Windows `cmd /C`） | `command`、可选 `cwd` / `timeout_seconds`（缺省 60 s）；超时或取消时终止整个进程树 |
+| `browser_control` | 隔离 profile 的 Chrome / Chromium / Edge（CDP） | `action`: `navigate` / `open`（`url`）、`evaluate`（`text`）、`click`（`selector`）、`type`（`selector`, `text`）、`screenshot`；页面卡死 30 s 自动关闭并重建新标签页 |
+| `computer_use` | 桌面鼠标、键盘与截屏 | `action`: `move` / `click`（`x`, `y`）、`type`（`text`）、`screenshot` |
+| `view_image` | 原生读取图片文件 | `path`；按魔数校验仅允许 PNG / JPEG / WebP / GIF，上限 4 MiB，返回 `{ data, media_type, bytes }` |
+| `diagnostics` | 非侵入式能力自检 | 无参数；仅跑固定 `echo` 测试、检查浏览器可执行文件与显示会话，不启动浏览器也不操作桌面 |
 
 剩下的只有执行卫生。其中**输出**是固定常量（那是设备愿意缓冲多少，也是读者预算），
 而**时间**由调用方决定：跑多久是调用方的事，唯一的硬上限是信封自己的寿命——
