@@ -10,15 +10,17 @@
     "@noble/hashes": "^2.4.0"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.0.1",
     "@cloudflare/workers-types": "5.20261025.1",
+    "@types/node": "^24.0.0",
+    "cf": "^1.0.0",
     "typescript": "^7.0.2",
-    "wrangler": "4.152.0",
-    "@types/node": "^24.0.0"
+    "vite": "^8.3.5"
   },
   "scripts": {
-    "build": "pnpm --dir console build",
-    "dev": "wrangler dev",
-    "deploy": "pnpm build && wrangler deploy",
+    "build": "pnpm --dir console build && vite build",
+    "dev": "vite dev",
+    "deploy": "pnpm build && cf deploy --prebuilt",
     "typecheck": "tsc --noEmit && tsc -p tests/tsconfig.json && pnpm --dir console exec tsc -b",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "check": "pnpm typecheck && pnpm test",
@@ -26,8 +28,8 @@
     "test:integration": "node --experimental-strip-types scripts/integration.mjs",
     "test:client": "cargo build --manifest-path clients/Cargo.toml && node --experimental-strip-types scripts/client-smoke.mjs",
     "test:mcp": "cargo build --manifest-path clients/Cargo.toml && node --experimental-strip-types scripts/mcp-smoke.mjs",
-    "db:init": "wrangler d1 execute exe --file worker/src/schema.sql --remote",
-    "db:init:local": "wrangler d1 execute exe --file worker/src/schema.sql --local",
+    "db:init": "cf d1 query 0db45c1a-59da-4109-87fc-d025cf4d3aad --sql \"$(cat worker/src/schema.sql)\"",
+    "db:init:local": "cf d1 raw 0db45c1a-59da-4109-87fc-d025cf4d3aad --local --sql \"$(cat worker/src/schema.sql)\"",
     "version:sync": "node scripts/version.mjs",
     "version:check": "node scripts/version.mjs --check"
   }
