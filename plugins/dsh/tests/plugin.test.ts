@@ -296,9 +296,9 @@ test("diagnostics returns structured shell and companion CLI status", async () =
       return { ok: true, output: {} };
     },
   });
-  const dir = mkdtempSync(join(tmpdir(), "dsh-exe-diag-"));
-  const { ctx, tools } = harness({ configDir: dir });
-  writeCallerConfig(dir, { endpoints: [simulator.base], devices: { lab: simulator.address } });
+  configure(simulator.address);
+  globalThis.fetch = simulator.fetch;
+  const { ctx, tools } = harness();
   apply(ctx, Config({}));
 
   const diag = (await execute(tools, "exe_diagnostics", { device: "lab" })) as {
@@ -317,6 +317,4 @@ test("diagnostics returns structured shell and companion CLI status", async () =
   assert.equal(blocks[0]?.type, "text");
   assert.match(blocks[0]?.text as string, /agent_desktop/);
 
-  await simulator.close();
-  rmSync(dir, { recursive: true, force: true });
 });
