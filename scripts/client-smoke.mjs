@@ -12,6 +12,7 @@ import { addressOf, decodeSecret, openAttachment } from "../shared/protocol.ts";
 
 const PORT = 8787;
 const base = `http://127.0.0.1:${PORT}`;
+const D1_ID = "0db45c1a-59da-4109-87fc-d025cf4d3aad";
 const configDir = mkdtempSync(join(tmpdir(), "exe-smoke-"));
 /** The first endpoint is a closed port: the client must probe and pick the second. */
 const DEAD_ENDPOINT = "http://127.0.0.1:1";
@@ -20,13 +21,14 @@ const clientEnv = () => ({ ...process.env, EXE_CONFIG_DIR: configDir, EXE_CLOUD:
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function main() {
-  spawnSync("npx", ["wrangler", "d1", "execute", "exe", "--local", "--command",
+  spawnSync("pnpm", ["exec", "cf", "d1", "raw", D1_ID, "--local", "--sql",
     "DROP TABLE IF EXISTS calls; DROP TABLE IF EXISTS devices; DROP TABLE IF EXISTS agents; DROP TABLE IF EXISTS request_nonces;"],
     { stdio: "ignore" });
-  spawnSync("npx", ["wrangler", "d1", "execute", "exe", "--local", "--file", "worker/src/schema.sql"], { stdio: "inherit" });
-  const dev = spawn("npx", ["wrangler", "dev", "--port", String(PORT), "--ip", "127.0.0.1"], {
+  const init = spawnSync("pnpm", ["exec", "cf", "d1", "raw", D1_ID, "--local", "--sql", readFileSync("worker/src/schema.sql", "utf8")], { stdio: "inherit" });
+  assert.equal(init.status, 0, "cf d1 raw --local failed to apply schema");
+  const dev = spawn("pnpm", ["exec", "vite", "dev", "--port", String(PORT), "--host", "127.0.0.1", "--strictPort"], {
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" },
+    env: { ...process.env, CI: "1" },
     detached: true,
   });
   let devLog = "";

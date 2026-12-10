@@ -22,13 +22,13 @@ Token 缺失时工作流会跳过部署并打 warning，不会把 CI 变红。
 ## 首次部署（手动，Cloudflare）
 
 ```sh
-wrangler login                       # 交互式，本机只做一次
-wrangler d1 create exe               # 记下 database_id，填进 wrangler.jsonc
-pnpm build                           # 构建控制台到 console/dist
-wrangler d1 execute exe --remote --file worker/src/schema.sql
-wrangler deploy
-wrangler pages project create exe-console --production-branch main
-wrangler pages deploy console/dist --project-name=exe-console --branch=main
+cf auth login                        # 交互式，本机只做一次
+cf d1 create --name exe              # 记下 database_id，填进 cloudflare.config.ts
+pnpm build                           # 构建控制台到 console/dist 与 .cloudflare/output/v1
+pnpm db:init                         # 执行 worker/src/schema.sql
+pnpm exec cf deploy --prebuilt
+cf pages create --name exe-console --production-branch main
+npx --yes wrangler@4 pages deploy console/dist --project-name=exe-console --branch=main
 ```
 
 把 `exe.ntnl.io` 指到 worker（Custom Domain 或 Route）即可，没有第三方身份提供方
@@ -44,9 +44,9 @@ wrangler pages deploy console/dist --project-name=exe-console --branch=main
 - 草稿期：结构变更一律「删表重建」。线上执行：
 
   ```sh
-  wrangler d1 execute exe --remote --command \
+  pnpm exec cf d1 query 0db45c1a-59da-4109-87fc-d025cf4d3aad --sql \
     "DROP TABLE IF EXISTS calls; DROP TABLE IF EXISTS devices;"
-  wrangler d1 execute exe --remote --file worker/src/schema.sql
+  pnpm db:init
   ```
 
   旧数据不解密、不迁移：它属于旧线格式，密钥与报文都对不上。线上只应该有
@@ -92,7 +92,7 @@ pnpm version:check           # CI 跑这个；有任何漂移就失败
 ## 日常发布
 
 ```sh
-pnpm deploy            # 构建控制台 + wrangler deploy
+pnpm deploy            # 构建控制台/Worker + cf deploy --prebuilt
 ```
 
 部署后自检：
@@ -106,7 +106,7 @@ exe doctor             # 在任意一台已接入的设备上
 
 ```sh
 pnpm --dir console dev                 # 前端 5173，代理到 8787
-wrangler dev                           # worker
+pnpm dev                               # worker (vite dev + @cloudflare/vite-plugin)
 pnpm db:init:local                     # 本地 D1 建表
 ```
 
@@ -130,5 +130,5 @@ iOS：见 `clients/ios/README.md`。
 
 ## 观测
 
-`wrangler tail exe` 看实时日志。日志里不会出现结果正文、私钥或请求签名；
+`cf workers tail exe` 看实时日志。日志里不会出现结果正文、私钥或请求签名；
 只出现设备地址、调用 id 与状态迁移。

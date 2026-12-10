@@ -2,6 +2,7 @@
 // device requests, a sealed call over SSE, a sealed result, and proof that the relay
 // never holds anything it could sign with or read.
 import { spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { makeBrowser, now, signedHeaders } from "./browser.mjs";
 import {
@@ -21,10 +22,11 @@ import {
 
 const PORT = 8787;
 const base = `http://127.0.0.1:${PORT}`;
+const D1_ID = "0db45c1a-59da-4109-87fc-d025cf4d3aad";
 
 /** Seeding rows the HTTP API cannot create (a call old enough for retention). */
-const d1 = (command) =>
-  spawnSync("npx", ["wrangler", "d1", "execute", "exe", "--local", "--command", command], { stdio: "ignore" });
+const d1 = (sql, stdio = "ignore") =>
+  spawnSync("pnpm", ["exec", "cf", "d1", "raw", D1_ID, "--local", "--sql", sql], { stdio });
 
 /** One process's registration: who it trusts and which run is behind the address. */
 async function registerDevice(identity, trust = [], runId = "run-1") {
@@ -54,17 +56,16 @@ async function waitForWorker() {
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
-  throw new Error("wrangler dev did not become ready");
+  throw new Error("local worker dev server did not become ready");
 }
 
 async function main() {
-  spawnSync("npx", ["wrangler", "d1", "execute", "exe", "--local", "--command",
-    "DROP TABLE IF EXISTS calls; DROP TABLE IF EXISTS devices; DROP TABLE IF EXISTS agents; DROP TABLE IF EXISTS request_nonces;"],
-    { stdio: "ignore" });
-  spawnSync("npx", ["wrangler", "d1", "execute", "exe", "--local", "--file", "worker/src/schema.sql"], { stdio: "inherit" });
-  const dev = spawn("npx", ["wrangler", "dev", "--port", String(PORT), "--ip", "127.0.0.1", "--test-scheduled"], {
+  d1("DROP TABLE IF EXISTS calls; DROP TABLE IF EXISTS devices; DROP TABLE IF EXISTS agents; DROP TABLE IF EXISTS request_nonces;");
+  const init = d1(readFileSync("worker/src/schema.sql", "utf8"), "inherit");
+  assert.equal(init.status, 0, "cf d1 raw --local failed to apply schema");
+  const dev = spawn("pnpm", ["exec", "vite", "dev", "--port", String(PORT), "--host", "127.0.0.1", "--strictPort"], {
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" },
+    env: { ...process.env, CI: "1" },
     detached: true,
   });
   let devLog = "";
@@ -575,7 +576,7 @@ async function run() {
   const staleId = crypto.randomUUID();
   const staleAt = now() - 40 * 60;
   d1(`INSERT INTO calls(call_id,device_address,caller,sealed,sig,issued_at,expires_at,status,settled_at,created_at) VALUES('${staleId}','${bulkAddress}','${browser.address}','x','x',${staleAt},${staleAt + 300},'succeeded',${staleAt},${staleAt})`);
-  const scheduled = await fetch(`${base}/__scheduled?cron=${encodeURIComponent("41 * * * *")}`);
+  const scheduled = await fetch(`${base}/cdn-cgi/local/scheduled?cron=${encodeURIComponent("41 * * * *")}`);
   assert.equal(scheduled.status, 200, "the retention cron runs");
   await assert.rejects(browser.request(base, "GET", `/api/calls/${staleId}`), /404/, "a call older than the window is gone");
   assert.equal((await browser.request(base, "GET", `/api/calls/${callId}`)).call.status, "succeeded", "a fresh call survives the sweep");
