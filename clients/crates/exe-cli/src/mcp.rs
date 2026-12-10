@@ -407,20 +407,51 @@ fn tool_list(prefix: &str, devices: &BTreeMap<String, String>) -> Value {
         },
         {
             "name": format!("{prefix}_browser"),
-            "description": "Control an isolated Chromium/Chrome/Edge browser on a REMOTE device \
-                            (navigate/open, evaluate, click, type, screenshot).",
+            "description": "Control an isolated Chromium/Chrome/Edge browser on a REMOTE device. \
+                            Prefer `inspect` (compact one-line-per-element handles e1..eN), semantic/ref targeting on \
+                            `click`/`type`/`press`/`select`, `run_script` (Playwright-style `page` locators), and \
+                            `batch` (multi-step cross-navigation sequences) over repeated screenshots.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device": device_schema,
                     "action": {
                         "type": "string",
-                        "enum": ["navigate", "open", "evaluate", "click", "type", "screenshot"],
+                        "enum": [
+                            "navigate", "open", "inspect", "click", "type", "press",
+                            "select", "wait", "run_script", "evaluate", "screenshot", "batch"
+                        ],
                         "description": "Browser action to perform."
                     },
                     "url": { "type": "string", "description": "HTTP(S) URL for navigate/open." },
-                    "selector": { "type": "string", "description": "CSS selector for click/type." },
-                    "text": { "type": "string", "description": "JS expression for evaluate, or text for type." }
+                    "ref": { "type": "string", "description": "Element handle (e.g. e1) from the latest inspect." },
+                    "selector": { "type": "string", "description": "CSS selector (traverses open Shadow DOM and same-origin iframes)." },
+                    "role": { "type": "string", "description": "ARIA/HTML role for semantic targeting (e.g. button, textbox, link)." },
+                    "name": { "type": "string", "description": "Accessible name paired with role." },
+                    "exact": { "type": "boolean", "description": "Require exact text match for role/label/placeholder/target_text." },
+                    "label": { "type": "string", "description": "Associated label text for form controls." },
+                    "placeholder": { "type": "string", "description": "Input placeholder text." },
+                    "target_text": { "type": "string", "description": "Visible text target for click/wait." },
+                    "nth": { "type": "integer", "description": "Zero-based index when multiple elements match." },
+                    "text": { "type": "string", "description": "Text to type, filter substring for inspect, wait text, or JS expression for evaluate." },
+                    "key": { "type": "string", "description": "Key name for press (e.g. Enter, Tab, Escape, ArrowDown)." },
+                    "value": { "type": "string", "description": "Option value or visible label for select." },
+                    "clear": { "type": "boolean", "description": "Clear existing value before typing (default true)." },
+                    "submit": { "type": "boolean", "description": "Press Enter after typing." },
+                    "script": { "type": "string", "description": "Async JS body executed with a Playwright-style `page` helper for run_script." },
+                    "steps": {
+                        "type": "array",
+                        "description": "Ordered action objects (up to 50) for cross-navigation batch execution.",
+                        "items": { "type": "object" }
+                    },
+                    "limit": { "type": "integer", "description": "Max elements returned by inspect (default 120, max 500)." },
+                    "ms": { "type": "integer", "description": "Fixed wait duration in milliseconds (up to 30000)." },
+                    "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds for wait." },
+                    "state": { "type": "string", "enum": ["visible", "attached", "hidden", "detached"], "description": "Target state for wait." },
+                    "wait": { "type": "boolean", "description": "Wait for document readiness after navigate/open (default true)." },
+                    "wait_ms": { "type": "integer", "description": "Max readiness wait after navigate/open in milliseconds." },
+                    "inspect": { "type": "boolean", "description": "Attach a compact inspect snapshot after the action completes." },
+                    "full_page": { "type": "boolean", "description": "Capture beyond viewport on screenshot." }
                 },
                 "required": ["device", "action"],
                 "additionalProperties": false
@@ -429,19 +460,41 @@ fn tool_list(prefix: &str, devices: &BTreeMap<String, String>) -> Value {
         },
         {
             "name": format!("{prefix}_computer"),
-            "description": "Perform a desktop action on a REMOTE device (move, click, type, screenshot).",
+            "description": "Perform desktop actions on a REMOTE device. Supports `inspect` (frontmost window \
+                            accessibility tree with e1..eN handles and automatic post-action semantic diff), \
+                            `ref` or (x, y) targeting on `move`/`click`/`double_click`/`right_click`/`scroll`, \
+                            `type`, `key` chords (e.g. cmd+c, ctrl+v, Enter), `wait`, `batch` sequences, \
+                            `screenshot`, and `zoom` (enlarged crop with exact coordinate mapping).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device": device_schema,
                     "action": {
                         "type": "string",
-                        "enum": ["move", "click", "type", "screenshot"],
+                        "enum": [
+                            "move", "click", "double_click", "right_click", "type", "key",
+                            "scroll", "wait", "inspect", "screenshot", "zoom", "batch"
+                        ],
                         "description": "Desktop action to perform."
                     },
-                    "x": { "type": "number", "description": "Horizontal coordinate for move/click." },
-                    "y": { "type": "number", "description": "Vertical coordinate for move/click." },
-                    "text": { "type": "string", "description": "Text to type for type." }
+                    "x": { "type": "number", "description": "Horizontal coordinate for pointer actions or zoom origin." },
+                    "y": { "type": "number", "description": "Vertical coordinate for pointer actions or zoom origin." },
+                    "ref": { "type": "string", "description": "Element handle (e.g. e1) from the latest inspect snapshot." },
+                    "text": { "type": "string", "description": "Text to type, or filter substring for inspect." },
+                    "key": { "type": "string", "description": "Key or chord for key action (e.g. Enter, Escape, cmd+shift+s, ctrl+c)." },
+                    "dx": { "type": "integer", "description": "Horizontal scroll delta (lines/ticks)." },
+                    "dy": { "type": "integer", "description": "Vertical scroll delta (lines/ticks)." },
+                    "ms": { "type": "integer", "description": "Wait duration in milliseconds (up to 30000)." },
+                    "width": { "type": "integer", "description": "Crop width in pixels for zoom." },
+                    "height": { "type": "integer", "description": "Crop height in pixels for zoom." },
+                    "scale": { "type": "number", "description": "Enlargement factor for zoom (1.0 to 4.0, default 2.0)." },
+                    "limit": { "type": "integer", "description": "Max elements returned by inspect (default 120, max 300)." },
+                    "diff": { "type": "boolean", "description": "Force or suppress post-action accessibility semantic diff." },
+                    "steps": {
+                        "type": "array",
+                        "description": "Ordered desktop action objects (up to 50) for batch execution.",
+                        "items": { "type": "object" }
+                    }
                 },
                 "required": ["device", "action"],
                 "additionalProperties": false
@@ -555,13 +608,39 @@ async fn call_tool(caller: &Caller, name: &str, args: &Value, cancel: Arc<Atomic
             return failed("`action` is required");
         };
         let mut call_args = json!({ "action": action });
-        for key in ["url", "selector", "text"] {
+        for key in [
+            "url",
+            "ref",
+            "selector",
+            "role",
+            "name",
+            "exact",
+            "label",
+            "placeholder",
+            "target_text",
+            "nth",
+            "text",
+            "key",
+            "value",
+            "clear",
+            "submit",
+            "script",
+            "steps",
+            "limit",
+            "ms",
+            "timeout_ms",
+            "state",
+            "wait",
+            "wait_ms",
+            "inspect",
+            "full_page",
+        ] {
             if let Some(value) = args.get(key) {
                 call_args[key] = value.clone();
             }
         }
         return match caller
-            .call(&address, "browser_control", call_args, 120, cancel)
+            .call(&address, "browser_control", call_args, 180, cancel)
             .await
         {
             Ok(outcome) => action_result(device, "browser_control", action, outcome),
@@ -574,7 +653,10 @@ async fn call_tool(caller: &Caller, name: &str, args: &Value, cancel: Arc<Atomic
             return failed("`action` is required");
         };
         let mut call_args = json!({ "action": action });
-        for key in ["x", "y", "text"] {
+        for key in [
+            "x", "y", "ref", "text", "key", "dx", "dy", "ms", "width", "height", "scale", "limit",
+            "diff", "steps",
+        ] {
             if let Some(value) = args.get(key) {
                 call_args[key] = value.clone();
             }
@@ -703,33 +785,64 @@ fn action_result(device: &str, tool: &str, action: &str, outcome: Outcome) -> Va
         return failed(format!("exe: {error}"));
     }
     let output = &body["output"];
-    if action == "screenshot" {
-        if output["truncated"].as_bool().unwrap_or(false) {
-            let reason = body["blob"]["error"]
-                .as_str()
-                .map(|error| format!(" ({error})"))
-                .unwrap_or_default();
-            return failed(format!("exe: screenshot did not arrive whole{reason}."));
-        }
-        if let Some(data) = output["data"].as_str().filter(|d| !d.is_empty()) {
-            return json!({
-                "content": [
-                    { "type": "image", "data": data, "mimeType": "image/png" },
-                    { "type": "text", "text": format!("[{device}] {tool} screenshot") }
-                ],
-                "structuredContent": {
-                    "device": device,
-                    "tool": tool,
-                    "action": action,
-                    "bytes_base64": data.len()
-                },
-            });
-        }
+    let image_action = matches!(action, "screenshot" | "zoom");
+    if image_action && output["truncated"].as_bool().unwrap_or(false) {
+        let reason = body["blob"]["error"]
+            .as_str()
+            .map(|error| format!(" ({error})"))
+            .unwrap_or_default();
+        return failed(format!("exe: {action} did not arrive whole{reason}."));
     }
+    if let Some(data) = output["data"].as_str().filter(|d| !d.is_empty()) {
+        let media_type = output["media_type"].as_str().unwrap_or("image/png");
+        let mut meta = output.as_object().cloned().unwrap_or_default();
+        meta.remove("data");
+        meta.remove("tool");
+        meta.remove("action");
+        meta.remove("media_type");
+        let text = if meta.is_empty() {
+            format!("[{device}] {tool} {action}")
+        } else {
+            format!(
+                "[{device}] {tool} {action}\n{}",
+                serde_json::to_string_pretty(&Value::Object(meta.clone())).unwrap_or_default()
+            )
+        };
+        let mut structured = json!({
+            "device": device,
+            "tool": tool,
+            "action": action,
+            "bytes_base64": data.len(),
+        });
+        if !meta.is_empty() {
+            structured["output"] = Value::Object(meta);
+        }
+        return json!({
+            "content": [
+                { "type": "image", "data": data, "mimeType": media_type },
+                { "type": "text", "text": text }
+            ],
+            "structuredContent": structured,
+        });
+    }
+    let text = if action == "inspect" {
+        if let Some(lines) = output["lines"].as_str() {
+            if let Some(url) = output["url"].as_str() {
+                let title = output["title"].as_str().unwrap_or_default();
+                format!("[{device}] {url} — {title}\n{lines}")
+            } else {
+                format!("[{device}] {tool} inspect\n{lines}")
+            }
+        } else {
+            serde_json::to_string_pretty(output).unwrap_or_default()
+        }
+    } else {
+        serde_json::to_string_pretty(output).unwrap_or_default()
+    };
     json!({
         "content": [{
             "type": "text",
-            "text": serde_json::to_string_pretty(output).unwrap_or_default()
+            "text": text
         }],
         "structuredContent": {
             "device": device,
@@ -1065,5 +1178,56 @@ mod tests {
         assert_eq!(result["content"][0]["type"], "image");
         assert_eq!(result["content"][0]["mimeType"], "image/png");
         assert_eq!(result["content"][0]["data"], png);
+    }
+
+    #[test]
+    fn computer_zoom_returns_image_block_and_coordinate_mapping() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let outcome = Outcome {
+            body: json!({
+                "ok": true,
+                "output": {
+                    "tool": "computer_use",
+                    "action": "zoom",
+                    "media_type": "image/png",
+                    "data": png,
+                    "region": { "x": 100, "y": 50, "width": 200, "height": 100 },
+                    "scale": { "x": 2.0, "y": 2.0 },
+                    "coordinate_mapping": "screen_x = region.x + img_x / scale.x; screen_y = region.y + img_y / scale.y"
+                }
+            }),
+            attachment: None,
+        };
+        let result = action_result("box", "computer_use", "zoom", outcome);
+        assert_eq!(result["content"][0]["type"], "image");
+        assert_eq!(result["content"][0]["data"], png);
+        assert!(result["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("coordinate_mapping"));
+        assert!(result["structuredContent"]["output"]["data"].is_null());
+    }
+
+    #[test]
+    fn browser_inspect_renders_compact_lines_directly() {
+        let outcome = Outcome {
+            body: json!({
+                "ok": true,
+                "output": {
+                    "tool": "browser_control",
+                    "action": "inspect",
+                    "url": "https://example.com",
+                    "title": "Example",
+                    "shown": 1,
+                    "total": 1,
+                    "lines": "e1 button \"Submit\""
+                }
+            }),
+            attachment: None,
+        };
+        let result = action_result("box", "browser_control", "inspect", outcome);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("https://example.com"));
+        assert!(text.contains("e1 button \"Submit\""));
     }
 }

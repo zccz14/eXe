@@ -305,3 +305,63 @@ test("browser and computer screenshots arrive as image attachments, and diagnost
   const diag = await execute(tools, "exe_diagnostics", { device: "lab" });
   assert.equal((diag.diagnostics as { shell: { status: string } }).shell.status, "ready");
 });
+
+test("computer zoom preserves coordinate mapping alongside image attachment, and browser inspect renders compact lines", async () => {
+  const simulator = simulateDevice({
+    answer: (call) => {
+      const args = call.args as { action?: string };
+      if (call.name === "computer_use" && args.action === "zoom") {
+        return {
+          ok: true,
+          output: {
+            tool: "computer_use",
+            action: "zoom",
+            media_type: "image/png",
+            data: PNG,
+            region: { x: 100, y: 40, width: 200, height: 100 },
+            scale: { x: 2, y: 2 },
+            coordinate_mapping: "screen_x = region.x + img_x / scale.x; screen_y = region.y + img_y / scale.y",
+          },
+        };
+      }
+      if (call.name === "browser_control" && args.action === "inspect") {
+        return {
+          ok: true,
+          output: {
+            tool: "browser_control",
+            action: "inspect",
+            url: "https://example.com",
+            title: "Example",
+            shown: 1,
+            total: 1,
+            lines: 'e1 button "Continue"',
+          },
+        };
+      }
+      return { ok: true, output: {} };
+    },
+  });
+  configure(simulator.address);
+  globalThis.fetch = simulator.fetch;
+  const { ctx, tools } = harness();
+  apply(ctx, Config({}));
+
+  const zoomed = await execute(tools, "exe_computer", {
+    device: "lab",
+    action: "zoom",
+    x: 100,
+    y: 40,
+    width: 200,
+    height: 100,
+    scale: 2,
+  });
+  assert.ok(zoomed.attachment);
+  const zoomBlocks = render(tools, "exe_computer", { device: "lab", action: "zoom" }, zoomed);
+  assert.equal(zoomBlocks[0]?.type, "image");
+  assert.ok(zoomBlocks[1]?.type === "text" && String((zoomBlocks[1] as { text?: string }).text ?? "").includes("coordinate_mapping"));
+
+  const inspected = await execute(tools, "exe_browser", { device: "lab", action: "inspect" });
+  const inspectBlocks = render(tools, "exe_browser", { device: "lab", action: "inspect" }, inspected);
+  assert.equal(inspectBlocks[0]?.type, "text");
+  assert.ok(inspectBlocks[0]?.type === "text" && String((inspectBlocks[0] as { text?: string }).text ?? "").includes('e1 button "Continue"'));
+});

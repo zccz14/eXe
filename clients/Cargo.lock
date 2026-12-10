@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "exe"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "exe-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "exe-mobile"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "exe",
  "jni",
