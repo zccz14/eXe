@@ -1,5 +1,7 @@
 //! Client runtime shared by the desktop binary and the mobile shells.
+pub mod browser;
 pub mod candidates;
+pub mod computer;
 pub mod config;
 pub mod exec;
 pub mod lock;

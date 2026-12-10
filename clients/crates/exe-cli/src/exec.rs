@@ -4,39 +4,24 @@
 //! no second local permission list. Every verb executes under the device user's
 //! account with bounded output, explicit deadlines, and process-tree cleanup on
 //! timeout or cancellation.
-use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::process::Command;
 use tokio::sync::watch;
-use tokio_tungstenite::tungstenite::Message;
 
+use crate::browser::{self, BrowserExecError};
+use crate::computer::{self, ComputerExecError};
 use crate::process::{self, ExecError};
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
-const DEFAULT_COMPUTER_TIMEOUT_SECONDS: u64 = 600;
 const MAX_OUTPUT_BYTES: usize = 10_000_000;
 pub const MAX_VIEW_IMAGE_BYTES: usize = 4 * 1024 * 1024;
-const CDP_BASE: &str = "http://127.0.0.1:9222";
-const CDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
-const CDP_RESTART_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[derive(Deserialize)]
-struct DevtoolsTarget {
-    id: String,
-    #[serde(rename = "webSocketDebuggerUrl")]
-    websocket_url: Option<String>,
-    #[serde(rename = "type")]
-    target_type: String,
-}
+pub use crate::browser::chromium_executable;
 
 fn failure(code: &str, error: &str) -> String {
     json!({ "ok": false, "code": code, "error": error }).to_string()
@@ -114,25 +99,6 @@ fn required_string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .with_context(|| format!("{key} is required"))
-}
-
-fn required_number(args: &Value, key: &str) -> Result<i64> {
-    args.get(key)
-        .and_then(|value| {
-            value
-                .as_i64()
-                .or_else(|| value.as_f64().map(|n| n.round() as i64))
-        })
-        .with_context(|| format!("{key} is required"))
-}
-
-fn valid_url(value: &str) -> Result<String> {
-    let parsed = url::Url::parse(value).context("url is invalid")?;
-    ensure!(
-        matches!(parsed.scheme(), "http" | "https"),
-        "url must use HTTP or HTTPS"
-    );
-    Ok(parsed.into())
 }
 
 // --- shell -------------------------------------------------------------------
@@ -243,36 +209,6 @@ async fn view_image(args: &Value) -> String {
 
 // --- browser_control ---------------------------------------------------------
 
-pub fn chromium_executable() -> Option<PathBuf> {
-    let candidates: Vec<PathBuf> = if cfg!(target_os = "macos") {
-        vec![
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into(),
-            "/Applications/Chromium.app/Contents/MacOS/Chromium".into(),
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge".into(),
-        ]
-    } else if cfg!(windows) {
-        let mut paths = Vec::new();
-        for root in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
-            if let Some(root) = std::env::var_os(root) {
-                let root = PathBuf::from(root);
-                paths.push(root.join("Google/Chrome/Application/chrome.exe"));
-                paths.push(root.join("Microsoft/Edge/Application/msedge.exe"));
-                paths.push(root.join("Chromium/Application/chrome.exe"));
-            }
-        }
-        paths
-    } else {
-        vec![
-            "/usr/bin/google-chrome".into(),
-            "/usr/bin/google-chrome-stable".into(),
-            "/usr/bin/chromium".into(),
-            "/usr/bin/chromium-browser".into(),
-            "/usr/bin/microsoft-edge".into(),
-        ]
-    };
-    candidates.into_iter().find(|path| path.is_file())
-}
-
 async fn browser_control(
     args: &Value,
     expires_at: u64,
@@ -284,18 +220,14 @@ async fn browser_control(
     };
     let timeout = match budget(
         args,
-        CDP_COMMAND_TIMEOUT.as_secs(),
+        browser::DEFAULT_COMMAND_TIMEOUT_SECONDS,
         expires_at,
         exe_core::unix_now(),
     ) {
         Ok(limit) => limit,
         Err(error) => return failure("invalid_args", error),
     };
-    let outcome = tokio::select! {
-        result = browser_control_inner(action, args, timeout) => result,
-        _ = process::wait_cancelled(cancel) => return failure("cancelled", "call cancelled by the caller"),
-    };
-    match outcome {
+    match browser::execute(action, args, timeout, cancel).await {
         Ok(result) => {
             let mut output = match result {
                 Value::Object(map) => map,
@@ -306,273 +238,14 @@ async fn browser_control(
                 }
             };
             output.insert("tool".into(), json!("browser_control"));
+            output
+                .entry("action".to_owned())
+                .or_insert_with(|| json!(action));
             json!({ "ok": true, "output": Value::Object(output) }).to_string()
         }
-        Err(error) => failure("browser_error", &error.to_string()),
+        Err(BrowserExecError::Cancelled) => failure("cancelled", "call cancelled by the caller"),
+        Err(BrowserExecError::Failed(error)) => failure("browser_error", &error.to_string()),
     }
-}
-
-async fn browser_control_inner(action: &str, args: &Value, timeout: Duration) -> Result<Value> {
-    ensure_browser().await?;
-    match action {
-        "navigate" | "open" => {
-            let url = valid_url(required_string(args, "url")?)?;
-            cdp_command(CDP_BASE, "Page.navigate", json!({ "url": url }), timeout).await
-        }
-        "evaluate" => {
-            let expression = required_string(args, "text")?;
-            cdp_command(
-                CDP_BASE,
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                    "awaitPromise": true
-                }),
-                timeout,
-            )
-            .await
-        }
-        "click" => {
-            let selector = required_string(args, "selector")?;
-            let expression = format!(
-                "document.querySelector({})?.click() ?? false",
-                serde_json::to_string(selector)?
-            );
-            cdp_command(
-                CDP_BASE,
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                    "awaitPromise": true
-                }),
-                timeout,
-            )
-            .await
-        }
-        "type" => {
-            let selector = required_string(args, "selector")?;
-            let text = required_string(args, "text")?;
-            let expression = format!(
-                "(() => {{ const element = document.querySelector({}); if (!element) return false; element.focus(); element.value = {}; element.dispatchEvent(new Event('input', {{bubbles:true}})); element.dispatchEvent(new Event('change', {{bubbles:true}})); return true }})()",
-                serde_json::to_string(selector)?,
-                serde_json::to_string(text)?
-            );
-            cdp_command(
-                CDP_BASE,
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                    "awaitPromise": true
-                }),
-                timeout,
-            )
-            .await
-        }
-        "screenshot" => {
-            cdp_command(
-                CDP_BASE,
-                "Page.captureScreenshot",
-                json!({ "format": "png" }),
-                timeout,
-            )
-            .await
-        }
-        unknown => bail!("unsupported browser action: {unknown}"),
-    }
-}
-
-async fn ensure_browser() -> Result<()> {
-    if devtools_target(CDP_BASE).await.is_ok() {
-        return Ok(());
-    }
-    let executable = chromium_executable().context("could not find Chromium, Chrome, or Edge")?;
-    let profile = crate::config::config_dir().join("browser");
-    std::fs::create_dir_all(&profile)?;
-    let mut command = std::process::Command::new(executable);
-    command
-        .arg("--remote-debugging-port=9222")
-        .arg("--remote-allow-origins=*")
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .arg("about:blank")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(process::CREATE_NO_WINDOW);
-    }
-    command.spawn().context("could not launch Chromium")?;
-    for _ in 0..20 {
-        if devtools_target(CDP_BASE).await.is_ok() {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    bail!("Chromium did not expose its DevTools endpoint")
-}
-
-async fn cdp_command(base: &str, method: &str, params: Value, timeout: Duration) -> Result<Value> {
-    let mut target_id = None;
-    let outcome = tokio::time::timeout(timeout, async {
-        let target = devtools_target(base).await?;
-        target_id = Some(target.id.clone());
-        browser_command(&target, method, params).await
-    })
-    .await;
-    match outcome {
-        Ok(result) => result,
-        Err(_) => {
-            if let Some(target_id) = target_id {
-                let _ =
-                    tokio::time::timeout(CDP_RESTART_TIMEOUT, restart_page(base, &target_id)).await;
-                bail!(
-                    "Browser Control timed out after {} seconds: the page was unresponsive; it has been closed and a fresh tab opened, retry the request",
-                    timeout.as_secs()
-                );
-            }
-            bail!(
-                "Browser Control timed out after {} seconds waiting for the browser to list targets",
-                timeout.as_secs()
-            );
-        }
-    }
-}
-
-async fn browser_command(target: &DevtoolsTarget, method: &str, params: Value) -> Result<Value> {
-    let websocket_url = target
-        .websocket_url
-        .as_deref()
-        .context("browser target has no DevTools socket")?;
-    let (mut socket, _) = tokio::time::timeout(
-        CDP_CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async(websocket_url),
-    )
-    .await
-    .context("Browser Control connect timed out")??;
-    socket
-        .send(Message::Text(
-            json!({ "id": 1, "method": method, "params": params })
-                .to_string()
-                .into(),
-        ))
-        .await?;
-    while let Some(message) = socket.next().await {
-        let message = message?;
-        if let Message::Text(text) = message {
-            let response: Value = serde_json::from_str(&text)?;
-            if response.get("id").and_then(Value::as_i64) == Some(1) {
-                if let Some(error) = response.get("error") {
-                    bail!("Browser Control failed: {error}");
-                }
-                return Ok(response.get("result").cloned().unwrap_or_else(|| json!({})));
-            }
-        }
-    }
-    bail!("Browser Control connection closed without a response")
-}
-
-async fn restart_page(base: &str, target_id: &str) {
-    if let Err(error) = restart_page_inner(base, target_id).await {
-        tracing::warn!(%error, target_id, "failed to restart unresponsive browser page");
-    }
-}
-
-async fn restart_page_inner(base: &str, target_id: &str) -> Result<()> {
-    let version: Value = reqwest::Client::new()
-        .get(format!("{base}/json/version"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let websocket_url = version
-        .get("webSocketDebuggerUrl")
-        .and_then(Value::as_str)
-        .context("browser has no DevTools socket")?;
-    let (mut socket, _) = tokio::time::timeout(
-        CDP_CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async(websocket_url),
-    )
-    .await
-    .context("Browser Control connect timed out")??;
-    socket
-        .send(Message::Text(
-            json!({
-                "id": 1,
-                "method": "Target.closeTarget",
-                "params": { "targetId": target_id }
-            })
-            .to_string()
-            .into(),
-        ))
-        .await?;
-    for _ in 0..30 {
-        if !page_target_ids(base)
-            .await?
-            .iter()
-            .any(|id| id.as_str() == target_id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    ensure!(
-        !page_target_ids(base)
-            .await?
-            .iter()
-            .any(|id| id.as_str() == target_id),
-        "unresponsive page {target_id} did not close"
-    );
-    if devtools_target(base).await.is_ok() {
-        return Ok(());
-    }
-    socket
-        .send(Message::Text(
-            json!({
-                "id": 2,
-                "method": "Target.createTarget",
-                "params": { "url": "about:blank" }
-            })
-            .to_string()
-            .into(),
-        ))
-        .await?;
-    for _ in 0..30 {
-        if devtools_target(base).await.is_ok() {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    bail!("browser has no page target after restart")
-}
-
-async fn page_target_ids(base: &str) -> Result<Vec<String>> {
-    let targets = reqwest::Client::new()
-        .get(format!("{base}/json/list"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<Vec<DevtoolsTarget>>()
-        .await?;
-    Ok(targets.into_iter().map(|target| target.id).collect())
-}
-
-async fn devtools_target(base: &str) -> Result<DevtoolsTarget> {
-    let targets = reqwest::Client::new()
-        .get(format!("{base}/json/list"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<Vec<DevtoolsTarget>>()
-        .await?;
-    targets
-        .into_iter()
-        .find(|target| target.target_type == "page" && target.websocket_url.is_some())
-        .context("browser has no page target")
 }
 
 // --- computer_use ------------------------------------------------------------
@@ -584,203 +257,22 @@ async fn computer_use(args: &Value, expires_at: u64, cancel: &mut watch::Receive
     };
     let limit = match budget(
         args,
-        DEFAULT_COMPUTER_TIMEOUT_SECONDS,
+        computer::DEFAULT_TIMEOUT_SECONDS,
         expires_at,
         exe_core::unix_now(),
     ) {
         Ok(limit) => limit,
         Err(error) => return failure("invalid_args", error),
     };
-    match action {
-        "move" | "click" => {
-            let (x, y) = match (required_number(args, "x"), required_number(args, "y")) {
-                (Ok(x), Ok(y)) => (x, y),
-                (Err(e), _) | (_, Err(e)) => return failure("invalid_args", &e.to_string()),
-            };
-            let command = match computer_command(action, x, y, None) {
-                Ok(command) => command,
-                Err(error) => return failure("invalid_args", &error.to_string()),
-            };
-            match process::output(command, limit, cancel).await {
-                Ok(output) => {
-                    let stdout_bytes = output.stdout.len().min(MAX_OUTPUT_BYTES);
-                    let stderr_bytes = output.stderr.len().min(MAX_OUTPUT_BYTES - stdout_bytes);
-                    json!({
-                        "ok": output.status.success(),
-                        "output": {
-                            "tool": "computer_use",
-                            "action": action,
-                            "exit_code": output.status.code(),
-                            "stdout": truncate(&output.stdout, stdout_bytes),
-                            "stderr": truncate(&output.stderr, stderr_bytes),
-                        }
-                    })
-                    .to_string()
-                }
-                Err(error) => from_exec_error(error),
-            }
-        }
-        "type" => {
-            let text = match required_string(args, "text") {
-                Ok(text) => text,
-                Err(error) => return failure("invalid_args", &error.to_string()),
-            };
-            let command = match computer_command("type", 0, 0, Some(text)) {
-                Ok(command) => command,
-                Err(error) => return failure("invalid_args", &error.to_string()),
-            };
-            match process::output(command, limit, cancel).await {
-                Ok(output) => {
-                    let stdout_bytes = output.stdout.len().min(MAX_OUTPUT_BYTES);
-                    let stderr_bytes = output.stderr.len().min(MAX_OUTPUT_BYTES - stdout_bytes);
-                    json!({
-                        "ok": output.status.success(),
-                        "output": {
-                            "tool": "computer_use",
-                            "action": action,
-                            "exit_code": output.status.code(),
-                            "stdout": truncate(&output.stdout, stdout_bytes),
-                            "stderr": truncate(&output.stderr, stderr_bytes),
-                        }
-                    })
-                    .to_string()
-                }
-                Err(error) => from_exec_error(error),
-            }
-        }
-        "screenshot" => {
-            let command = screenshot_command();
-            match process::output(command, limit, cancel).await {
-                Ok(output) => {
-                    if !output.status.success() {
-                        return failure(
-                            "screenshot_failed",
-                            &format!(
-                                "screenshot failed: {}",
-                                String::from_utf8_lossy(&output.stderr).trim()
-                            ),
-                        );
-                    }
-                    let Ok(data) = String::from_utf8(output.stdout) else {
-                        return failure("screenshot_failed", "screenshot output is not UTF-8");
-                    };
-                    json!({
-                        "ok": true,
-                        "output": {
-                            "tool": "computer_use",
-                            "action": "screenshot",
-                            "data": data.trim(),
-                        }
-                    })
-                    .to_string()
-                }
-                Err(error) => from_exec_error(error),
-            }
-        }
-        unknown => failure(
-            "invalid_args",
-            &format!("unsupported computer action: {unknown}"),
+    match computer::execute(action, args, limit, cancel).await {
+        Ok((ok, output)) => json!({ "ok": ok, "output": output }).to_string(),
+        Err(ComputerExecError::InvalidArgs(msg)) => failure("invalid_args", &msg),
+        Err(ComputerExecError::Cancelled) => failure("cancelled", "call cancelled by the caller"),
+        Err(ComputerExecError::TimedOut(dur)) => failure(
+            "timeout",
+            &format!("command exceeded {}s and was killed", dur.as_secs()),
         ),
-    }
-}
-
-fn computer_command(action: &str, x: i64, y: i64, text: Option<&str>) -> Result<Command> {
-    #[cfg(target_os = "macos")]
-    {
-        let script = match action {
-            "move" => format!(
-                "tell application \"System Events\" to set the position of the mouse to {{{x}, {y}}}"
-            ),
-            "click" => format!("tell application \"System Events\" to click at {{{x}, {y}}}"),
-            "type" => format!(
-                "tell application \"System Events\" to keystroke {}",
-                serde_json::to_string(text.context("text is required")?)?
-            ),
-            _ => bail!("unsupported computer action"),
-        };
-        let mut command = Command::new("/usr/bin/osascript");
-        command.args(["-e", &script]);
-        Ok(command)
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let script = match action {
-            "move" => format!(
-                "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Cursor]::Position=New-Object System.Drawing.Point({x},{y})"
-            ),
-            "click" => format!(
-                "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class Mouse {{ [DllImport(\"user32.dll\")] public static extern void mouse_event(int f,int x,int y,int d,int e); [DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int x,int y); }}'; [Mouse]::SetCursorPos({x},{y}); [Mouse]::mouse_event(2,0,0,0,0); [Mouse]::mouse_event(4,0,0,0,0)"
-            ),
-            "type" => format!(
-                "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait({})",
-                serde_json::to_string(text.context("text is required")?)?
-            ),
-            _ => bail!("unsupported computer action"),
-        };
-        let mut command = Command::new("powershell");
-        command.args(["-NoProfile", "-Command", &script]);
-        Ok(command)
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let mut command = Command::new("xdotool");
-        match action {
-            "move" => {
-                command.args(["mousemove", &x.to_string(), &y.to_string()]);
-            }
-            "click" => {
-                command.args([
-                    "mousemove",
-                    "--sync",
-                    &x.to_string(),
-                    &y.to_string(),
-                    "click",
-                    "1",
-                ]);
-            }
-            "type" => {
-                command.args([
-                    "type",
-                    "--delay",
-                    "1",
-                    "--",
-                    text.context("text is required")?,
-                ]);
-            }
-            _ => bail!("unsupported computer action"),
-        }
-        Ok(command)
-    }
-}
-
-fn screenshot_command() -> Command {
-    #[cfg(target_os = "macos")]
-    {
-        let mut command = Command::new("/bin/sh");
-        command.args([
-            "-c",
-            "f=$(mktemp \"${TMPDIR:-/tmp}/exe-shot.XXXXXX\"); /usr/sbin/screencapture -x -t png \"$f\" && /usr/bin/base64 -i \"$f\"; rc=$?; rm -f \"$f\"; exit $rc",
-        ]);
-        command
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let mut command = Command::new("powershell");
-        command.args([
-            "-NoProfile",
-            "-Command",
-            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $bounds=[System.Windows.Forms.SystemInformation]::VirtualScreen; $bitmap=[System.Drawing.Bitmap]::new($bounds.Width,$bounds.Height); $graphics=[System.Drawing.Graphics]::FromImage($bitmap); $graphics.CopyFromScreen($bounds.X,$bounds.Y,0,0,$bitmap.Size); $stream=[System.IO.MemoryStream]::new(); $bitmap.Save($stream,[System.Drawing.Imaging.ImageFormat]::Png); [Convert]::ToBase64String($stream.ToArray())",
-        ]);
-        command
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let mut command = Command::new("/bin/sh");
-        command.args([
-            "-c",
-            "f=$(mktemp \"${TMPDIR:-/tmp}/exe-shot.XXXXXX\"); import -window root -silent \"png:$f\" && base64 -w0 \"$f\"; rc=$?; rm -f \"$f\"; exit $rc",
-        ]);
-        command
+        Err(ComputerExecError::Failed { code, message }) => failure(code, &message),
     }
 }
 
@@ -830,15 +322,6 @@ pub async fn diagnostics() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-    use axum::extract::State;
-    use axum::response::Response;
-    use axum::routing::get;
-    use axum::{Json, Router};
-    use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    use tokio::net::TcpListener;
 
     #[test]
     fn a_command_may_ask_for_more_than_a_minute() {
@@ -1013,98 +496,5 @@ mod tests {
         assert_eq!(value["output"]["shell"]["status"], "ready");
         assert_ne!(value["output"]["browser"]["status"], "ready");
         assert_ne!(value["output"]["desktop"]["status"], "ready");
-    }
-
-    struct FakeBrowser {
-        address: SocketAddr,
-        page_closed: AtomicBool,
-        page_recreated: AtomicBool,
-    }
-
-    async fn version(State(browser): State<Arc<FakeBrowser>>) -> Json<Value> {
-        Json(json!({
-            "webSocketDebuggerUrl": format!("ws://{}/devtools/browser", browser.address)
-        }))
-    }
-
-    async fn list(State(browser): State<Arc<FakeBrowser>>) -> Json<Value> {
-        let page = |id: &str| {
-            json!({
-                "id": id,
-                "type": "page",
-                "webSocketDebuggerUrl": format!("ws://{}/devtools/page/{id}", browser.address)
-            })
-        };
-        if !browser.page_closed.load(Ordering::SeqCst) {
-            Json(json!([page("page-1")]))
-        } else if !browser.page_recreated.load(Ordering::SeqCst) {
-            Json(json!([]))
-        } else {
-            Json(json!([page("page-2")]))
-        }
-    }
-
-    async fn unresponsive_page(ws: WebSocketUpgrade) -> Response {
-        ws.on_upgrade(|mut socket: WebSocket| async move {
-            let _ = socket.recv().await;
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-        })
-    }
-
-    async fn browser_socket(
-        State(browser): State<Arc<FakeBrowser>>,
-        ws: WebSocketUpgrade,
-    ) -> Response {
-        ws.on_upgrade(move |mut socket: WebSocket| async move {
-            while let Some(Ok(message)) = socket.recv().await {
-                if let WsMessage::Text(text) = message {
-                    let request: Value = serde_json::from_str(text.as_str()).unwrap();
-                    match request["method"].as_str() {
-                        Some("Target.closeTarget") => {
-                            browser.page_closed.store(true, Ordering::SeqCst)
-                        }
-                        Some("Target.createTarget") => {
-                            browser.page_recreated.store(true, Ordering::SeqCst)
-                        }
-                        _ => {}
-                    }
-                    let response = json!({ "id": request["id"], "result": {} }).to_string();
-                    let _ = socket.send(WsMessage::Text(response.into())).await;
-                }
-            }
-        })
-    }
-
-    #[tokio::test]
-    async fn browser_command_restarts_unresponsive_page_after_timeout() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let browser = Arc::new(FakeBrowser {
-            address,
-            page_closed: AtomicBool::new(false),
-            page_recreated: AtomicBool::new(false),
-        });
-        let app = Router::new()
-            .route("/json/version", get(version))
-            .route("/json/list", get(list))
-            .route("/devtools/page/page-1", get(unresponsive_page))
-            .route("/devtools/browser", get(browser_socket))
-            .with_state(browser.clone());
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let base = format!("http://{address}");
-        let error = cdp_command(
-            &base,
-            "Runtime.evaluate",
-            json!({ "expression": "1+1" }),
-            Duration::from_millis(300),
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("unresponsive"), "{error}");
-        assert!(browser.page_closed.load(Ordering::SeqCst));
-        assert!(browser.page_recreated.load(Ordering::SeqCst));
-        server.abort();
     }
 }
