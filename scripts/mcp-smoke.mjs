@@ -110,7 +110,7 @@ async function main() {
     assert.ok(hello.capabilities.tools, "tools are advertised");
 
     const listed = await rpc("tools/list", {});
-    assert.deepEqual(listed.tools.map((tool) => tool.name), ["exe_devices", "exe_bash", "exe_image", "exe_browser", "exe_computer", "exe_diagnostics"]);
+    assert.deepEqual(listed.tools.map((tool) => tool.name), ["exe_devices", "exe_bash", "exe_image", "exe_diagnostics"]);
     for (const tool of listed.tools) assert.equal(tool.inputSchema.type, "object");
 
     const devices = await rpc("tools/call", { name: "exe_devices", arguments: {} });

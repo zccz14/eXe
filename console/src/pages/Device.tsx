@@ -14,8 +14,6 @@ const TOOL_PRESETS: ReadonlyArray<{ name: string; args: string }> = [
   { name: "shell", args: '{"command":"uname -a"}' },
   { name: "diagnostics", args: "{}" },
   { name: "view_image", args: '{"path":"/tmp/screenshot.png"}' },
-  { name: "browser_control", args: '{"action":"screenshot"}' },
-  { name: "computer_use", args: '{"action":"screenshot"}' },
 ];
 
 /** Extracts an inline base64 image preview from view_image or screenshot outputs. */
@@ -25,7 +23,7 @@ function imagePreview(value: unknown): { src: string; mediaType: string } | null
   if (typeof output !== "object" || output === null) return null;
   const record = output as { tool?: unknown; data?: unknown; media_type?: unknown; truncated?: unknown };
   if (record.truncated === true || typeof record.data !== "string" || record.data.length === 0) return null;
-  if (record.tool !== "view_image" && record.tool !== "browser_control" && record.tool !== "computer_use") return null;
+  if (record.tool !== "view_image") return null;
   const mediaType = typeof record.media_type === "string" ? record.media_type : "image/png";
   return { src: `data:${mediaType};base64,${record.data}`, mediaType };
 }

@@ -235,10 +235,8 @@ eXe 不做审计、不做归档，也不替任何一方留档：要留历史，�
 | 动词 | 能力 | 参数与说明 |
 |---|---|---|
 | `shell` | 平台 shell（Unix `sh -c` / Windows `cmd /C`） | `command`、可选 `cwd` / `timeout_seconds`（缺省 60 s）；超时或取消时终止整个进程树 |
-| `browser_control` | 隔离 profile 的 Chrome / Chromium / Edge（CDP） | `action`: `navigate` / `open`（`url`）、`inspect`（紧凑行式元素观测，分配 `e1..eN` 句柄、穿透 open Shadow DOM 与同源 iframe、支持 `selector`/`text`/`limit` 过滤与显式截断）、`click` / `type` / `press` / `select`（支持 `ref`、CSS `selector`、`role`+`name`、`label`、`placeholder`、`target_text` 定位及动作后可选 `inspect`）、`wait`、`run_script`（页内 Playwright 风格 `page` 定位与自动等待脚本）、`evaluate`（`text`）、`screenshot`（可选 `full_page`）、`batch`（单条 CDP 会话内顺序执行最多 50 步跨导航动作，遇首个失败即停并附带进度与页面 `inspect`）；页面卡死 30 s 自动关闭并重建新标签页 |
-| `computer_use` | 桌面鼠标、键盘、无障碍观测与局部放大 | `action`: `inspect`（前台窗口无障碍树紧凑行式观测，分配 `e1..eN` 句柄并缓存在进程内）、`move` / `click` / `double_click` / `right_click` / `scroll`（支持 `(x, y)` 或 `ref` 定位）、`type`（`text`）、`key`（单键与跨平台组合键如 `cmd+c`/`ctrl+v`/`Enter`）、`wait`（`ms`）、`screenshot`、`zoom`（按 `{x, y, width, height, scale}` 区域裁切放大并返回精确坐标映射）、`batch`（顺序执行最多 50 步，遇首个失败即停并回报进度）；已有无障碍快照时动作后自动附带紧凑 `~`/`+`/`-` 语义 Diff（可用 `diff` 显式开关） |
 | `view_image` | 原生读取图片文件 | `path`；按魔数校验仅允许 PNG / JPEG / WebP / GIF，上限 4 MiB，返回 `{ data, media_type, bytes }` |
-| `diagnostics` | 非侵入式能力自检 | 无参数；仅跑固定 `echo` 测试、检查浏览器可执行文件与显示会话，不启动浏览器也不操作桌面 |
+| `diagnostics` | 非侵入式能力自检 | 无参数；跑固定 `echo` 测试，并检查设备是否已安装 `agent-browser` / `agent-desktop`（未安装时返回安装指引），不启动浏览器也不操作桌面 |
 
 剩下的只有执行卫生。其中**输出**是固定常量（那是设备愿意缓冲多少，也是读者预算），
 而**时间**由调用方决定：跑多久是调用方的事，唯一的硬上限是信封自己的寿命——
@@ -250,6 +248,8 @@ eXe 不做审计、不做归档，也不替任何一方留档：要留历史，�
 | 内联阈值 | 64 KiB | 结果超过它就改走附件：正文以 `"blob"` 方向另封、存进 R2，行里只留 `blob_bytes`。这个数是**读者预算**，不是存储预算——结果是要进模型的上下文的，几万字节已经很多 |
 | 预览 | 32 KiB / 8 KiB | 被截断的结果仍带回 stdout 与 stderr 的开头，外加 `stdout_bytes` / `stderr_bytes`。指针不带预览，等于逼人再走一趟 |
 | 附件上限 | 16 MB | 单个附件的密文大小；附件随调用一起过期 |
+
+浏览器与桌面自动化不再作为 eXe 内置动词：直接在设备上安装 [`agent-browser`](https://github.com/vercel-labs/agent-browser) 和 [`agent-desktop`](https://github.com/vercel-labs/agent-desktop)，通过 `shell` 调用并用 `view_image` 看截图。
 
 这个 shell 以设备用户的身份运行，没有沙箱、没有二次确认。这就是「信任即授权」的代价：
 信任错一个地址，等于把整台机器交出去。

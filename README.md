@@ -96,17 +96,24 @@ phone   = "<设备地址>"
 | `exe_devices` | 列出设备，以及它们是否已登记、是否在线 |
 | `exe_bash` | 在**远端设备**上执行 shell（`device` / `command` / `cwd` / `timeout_seconds`） |
 | `exe_image` | 原生读设备上的图片（PNG/JPEG/WebP/GIF，≤ 4 MiB），作为图片交给模型 |
-| `exe_browser` | 控制远端设备隔离 profile 的浏览器（`navigate`/`open`/`evaluate`/`click`/`type`/`screenshot`） |
-| `exe_computer` | 操作远端设备桌面（`move`/`click`/`type`/`screenshot`） |
-| `exe_diagnostics` | 非侵入式检查远端设备 shell / 浏览器 / 桌面可用性 |
+| `exe_diagnostics` | 非侵入式检查远端设备 shell 以及 `agent-browser` / `agent-desktop` 安装状态与指引 |
 
 工具名带前缀是刻意的：harness 把所有 server 的工具拍平成一张表，而每个 agent 本来就有
 自己的 `bash`；裸名会被内建工具或先到的 server 遮蔽。
 
+需要操作远端浏览器或桌面应用时，eXe 不单独维护专用工具，直接引导在设备上安装独立 CLI，由 `exe_bash` 调用、截图交给 `exe_image` 查看：
+
+```sh
+# macOS（其他平台见各自 GitHub Releases 或 npm install -g）
+brew install agent-browser agent-desktop
+```
+
+`exe` 初始化和 `exe doctor` 会自动检查这两者的安装状态并给出安装提示。
+
 ## 在 DeepSeek Harness 里用
 
-eXe 的执行面不只给 MCP：DeepSeek Harness（dsh）用户可以直接装一个插件，三个工具
-（`exe_devices` / `exe_bash` / `exe_image`）就跑在 harness 进程里——不用 Rust 二进制、
+eXe 的执行面不只给 MCP：DeepSeek Harness（dsh）用户可以直接装一个插件，核心工具
+（`exe_devices` / `exe_bash` / `exe_image` / `exe_diagnostics`）就跑在 harness 进程里——不用 Rust 二进制、
 不绕 MCP，截图作为图片交给模型：
 
 ```sh

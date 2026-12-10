@@ -1,7 +1,6 @@
 /**
  * dsh-plugin-exe — a DeepSeek Harness bundle that puts the user's own devices
- * behind model-facing tools (`devices`, `bash`, `image`, `browser`, `computer`,
- * `diagnostics`).
+ * behind model-facing tools (`devices`, `bash`, `image`, `diagnostics`).
  *
  * eXe is an execution plane: a device runs the commands its `trust` list
  * accepts, and the relay in between only moves sealed bytes. This plugin is a
@@ -216,6 +215,7 @@ export function apply(ctx: Context, config: Config): void {
         "Prefer one command that does the whole job (`cd x && a && b`) over many small ones: every call is a round trip " +
         "through the relay. Use `cwd` instead of `cd` when only the directory matters. " +
         "A call that fails with `lost` may already have run on the device: check the device before retrying. " +
+        "For browser or desktop automation, call `agent-browser` or `agent-desktop` through this tool and read screenshots with the image tool. " +
         "This does not look at files here; read them on the device or ask for an image with the image tool.",
       parameters: {
         device: {
@@ -336,241 +336,12 @@ export function apply(ctx: Context, config: Config): void {
     }),
   );
 
-  function stripImageMeta(output: Record<string, unknown>): Record<string, unknown> | undefined {
-    const meta: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(output)) {
-      if (key === "data" || key === "tool" || key === "action" || key === "media_type") continue;
-      meta[key] = val;
-    }
-    return Object.keys(meta).length > 0 ? meta : undefined;
-  }
-
-  function renderActionText(domain: string, device: string, action: string, output: unknown): string {
-    if (output && typeof output === "object" && !Array.isArray(output)) {
-      const record = output as Record<string, unknown>;
-      if (action === "inspect" && typeof record.lines === "string") {
-        if (typeof record.url === "string") {
-          const title = typeof record.title === "string" ? record.title : "";
-          return `[${device}] ${record.url} — ${title}\n${record.lines}`;
-        }
-        return `[${device}] ${domain} inspect\n${record.lines}`;
-      }
-    }
-    return `[${device}] ${domain} ${action}\n${JSON.stringify(output ?? {}, null, 2)}`;
-  }
-
-  ctx.tools.register(
-    defineTool({
-      name: `${prefix}_browser`,
-      description:
-        "Control an isolated Chromium/Chrome/Edge browser on a REMOTE device through eXe. " +
-        "Prefer `inspect` (compact one-line-per-element handles e1..eN), semantic/ref targeting on " +
-        "`click`/`type`/`press`/`select`, `run_script` (Playwright-style `page` locators), and " +
-        "`batch` (multi-step cross-navigation sequences) over repeated screenshots.",
-      parameters: {
-        device: {
-          type: "string",
-          required: true,
-          description: "Device label from the devices tool, or the device's address.",
-        },
-        action: {
-          type: "string",
-          required: true,
-          description:
-            "Browser action: navigate, open, inspect, click, type, press, select, wait, run_script, evaluate, screenshot, or batch.",
-        },
-        url: { type: "string", description: "HTTP(S) URL for navigate/open." },
-        ref: { type: "string", description: "Element handle (e.g. e1) from the latest inspect." },
-        selector: { type: "string", description: "CSS selector (traverses open Shadow DOM and same-origin iframes)." },
-        role: { type: "string", description: "ARIA/HTML role for semantic targeting." },
-        name: { type: "string", description: "Accessible name paired with role." },
-        exact: { type: "boolean", description: "Require exact match for semantic locators." },
-        label: { type: "string", description: "Associated label text for form controls." },
-        placeholder: { type: "string", description: "Input placeholder text." },
-        target_text: { type: "string", description: "Visible text target for click/wait." },
-        nth: { type: "integer", description: "Zero-based index when multiple elements match." },
-        text: { type: "string", description: "Input text for type, filter text for inspect, wait text, or JS expression for evaluate." },
-        key: { type: "string", description: "Key name for press (e.g. Enter, Tab, Escape, ArrowDown)." },
-        value: { type: "string", description: "Option value or label for select." },
-        clear: { type: "boolean", description: "Clear existing value before typing (default true)." },
-        submit: { type: "boolean", description: "Press Enter after typing." },
-        script: { type: "string", description: "Async JS body executed with Playwright-style `page` helper for run_script." },
-        steps: { type: "json", description: "Ordered array of up to 50 action objects for cross-navigation batch execution." },
-        limit: { type: "integer", description: "Max elements returned by inspect (default 120, max 500)." },
-        ms: { type: "integer", description: "Fixed wait duration in ms (up to 30000)." },
-        timeout_ms: { type: "integer", description: "Timeout in ms for wait." },
-        state: { type: "string", description: "Target state for wait: visible, attached, hidden, detached." },
-        wait: { type: "boolean", description: "Wait for document readiness after navigate/open (default true)." },
-        wait_ms: { type: "integer", description: "Max readiness wait after navigate/open in ms." },
-        inspect: { type: "boolean", description: "Attach a compact inspect snapshot after the action." },
-        full_page: { type: "boolean", description: "Capture beyond viewport on screenshot." },
-      },
-      output: {
-        schema: {
-          type: "object",
-          additionalProperties: false,
-          properties: {
-            device: { type: "string", required: true },
-            action: { type: "string", required: true },
-            output: { type: "json" },
-            attachment: { type: "json" },
-          },
-        },
-        render: (_args, value): ContentBlock[] => {
-          if (value.attachment !== undefined) {
-            const label =
-              value.output !== undefined
-                ? `[${value.device}] browser ${value.action}\n${JSON.stringify(value.output, null, 2)}`
-                : `[${value.device}] browser ${value.action}`;
-            return [
-              { type: "image", attachment: value.attachment as unknown as ImageAttachmentRef },
-              { type: "text", text: label },
-            ];
-          }
-          return [{ type: "text", text: renderActionText("browser", value.device, value.action, value.output) }];
-        },
-      },
-      async execute(args, exec) {
-        const caller = callerOf();
-        const client = relayOf();
-        const payload: Record<string, unknown> = { action: args.action };
-        for (const key of [
-          "url", "ref", "selector", "role", "name", "exact", "label", "placeholder",
-          "target_text", "nth", "text", "key", "value", "clear", "submit", "script",
-          "steps", "limit", "ms", "timeout_ms", "state", "wait", "wait_ms", "inspect",
-          "full_page",
-        ] as const) {
-          if (args[key] !== undefined) payload[key] = args[key];
-        }
-        const outcome = await client.call({
-          device: addressForDevice(caller, args.device),
-          name: "browser_control",
-          args: payload,
-          ttlSeconds: Math.min(180, config.maxCallSeconds),
-          signal: exec.signal,
-        });
-        if (ctx.get("attachments") !== undefined) {
-          const out = toolOutput(args.device, outcome);
-          const hasData = typeof out.data === "string" && out.data.trim().length > 0;
-          if (args.action === "screenshot" || hasData) {
-            const base64 = imageBase64(args.device, `browser ${args.action}`, outcome);
-            const bytes = new Uint8Array(Buffer.from(base64, "base64"));
-            const saved = await saveImageBytes(bytes, `browser ${args.action}`, `browser-${args.action}.png`);
-            const meta = stripImageMeta(out);
-            return meta !== undefined
-              ? { device: args.device, action: args.action, output: meta as JsonValue, attachment: saved.attachment }
-              : { device: args.device, action: args.action, attachment: saved.attachment };
-          }
-          return { device: args.device, action: args.action, output: out as JsonValue };
-        }
-        return { device: args.device, action: args.action, output: toolOutput(args.device, outcome) as JsonValue };
-      },
-    }),
-  );
-
-  ctx.tools.register(
-    defineTool({
-      name: `${prefix}_computer`,
-      description:
-        "Perform desktop actions on a REMOTE device through eXe. Supports `inspect` (frontmost window " +
-        "accessibility tree with e1..eN handles and automatic post-action semantic diff), `ref` or (x, y) " +
-        "targeting on `move`/`click`/`double_click`/`right_click`/`scroll`, `type`, `key` chords " +
-        "(e.g. cmd+c, ctrl+v, Enter), `wait`, `batch` sequences, `screenshot`, and `zoom` (enlarged crop " +
-        "with exact screen coordinate mapping).",
-      parameters: {
-        device: {
-          type: "string",
-          required: true,
-          description: "Device label from the devices tool, or the device's address.",
-        },
-        action: {
-          type: "string",
-          required: true,
-          description:
-            "Desktop action: move, click, double_click, right_click, type, key, scroll, wait, inspect, screenshot, zoom, or batch.",
-        },
-        x: { type: "number", description: "Horizontal pixel coordinate for pointer actions or zoom origin." },
-        y: { type: "number", description: "Vertical pixel coordinate for pointer actions or zoom origin." },
-        ref: { type: "string", description: "Element handle (e.g. e1) from the latest inspect snapshot." },
-        text: { type: "string", description: "Text to type, or filter substring for inspect." },
-        key: { type: "string", description: "Key or chord for key action (e.g. Enter, Escape, cmd+shift+s, ctrl+c)." },
-        dx: { type: "integer", description: "Horizontal scroll delta." },
-        dy: { type: "integer", description: "Vertical scroll delta." },
-        ms: { type: "integer", description: "Wait duration in ms (up to 30000)." },
-        width: { type: "integer", description: "Crop width in pixels for zoom." },
-        height: { type: "integer", description: "Crop height in pixels for zoom." },
-        scale: { type: "number", description: "Enlargement factor for zoom (1.0 to 4.0, default 2.0)." },
-        limit: { type: "integer", description: "Max elements returned by inspect (default 120, max 300)." },
-        diff: { type: "boolean", description: "Force or suppress post-action accessibility semantic diff." },
-        steps: { type: "json", description: "Ordered array of up to 50 desktop action objects for batch execution." },
-      },
-      output: {
-        schema: {
-          type: "object",
-          additionalProperties: false,
-          properties: {
-            device: { type: "string", required: true },
-            action: { type: "string", required: true },
-            output: { type: "json" },
-            attachment: { type: "json" },
-          },
-        },
-        render: (_args, value): ContentBlock[] => {
-          if (value.attachment !== undefined) {
-            const label =
-              value.output !== undefined
-                ? `[${value.device}] computer ${value.action}\n${JSON.stringify(value.output, null, 2)}`
-                : `[${value.device}] computer ${value.action}`;
-            return [
-              { type: "image", attachment: value.attachment as unknown as ImageAttachmentRef },
-              { type: "text", text: label },
-            ];
-          }
-          return [{ type: "text", text: renderActionText("computer", value.device, value.action, value.output) }];
-        },
-      },
-      async execute(args, exec) {
-        const caller = callerOf();
-        const client = relayOf();
-        const payload: Record<string, unknown> = { action: args.action };
-        for (const key of [
-          "x", "y", "ref", "text", "key", "dx", "dy", "ms", "width", "height",
-          "scale", "limit", "diff", "steps",
-        ] as const) {
-          if (args[key] !== undefined) payload[key] = args[key];
-        }
-        const outcome = await client.call({
-          device: addressForDevice(caller, args.device),
-          name: "computer_use",
-          args: payload,
-          ttlSeconds: Math.min(config.defaultTimeoutSeconds + 60, config.maxCallSeconds),
-          signal: exec.signal,
-        });
-        if (ctx.get("attachments") !== undefined) {
-          const out = toolOutput(args.device, outcome);
-          const hasData = typeof out.data === "string" && out.data.trim().length > 0;
-          if (args.action === "screenshot" || args.action === "zoom" || hasData) {
-            const base64 = imageBase64(args.device, `desktop ${args.action}`, outcome);
-            const bytes = new Uint8Array(Buffer.from(base64, "base64"));
-            const saved = await saveImageBytes(bytes, `desktop ${args.action}`, `desktop-${args.action}.png`);
-            const meta = stripImageMeta(out);
-            return meta !== undefined
-              ? { device: args.device, action: args.action, output: meta as JsonValue, attachment: saved.attachment }
-              : { device: args.device, action: args.action, attachment: saved.attachment };
-          }
-          return { device: args.device, action: args.action, output: out as JsonValue };
-        }
-        return { device: args.device, action: args.action, output: toolOutput(args.device, outcome) as JsonValue };
-      },
-    }),
-  );
-
   ctx.tools.register(
     defineTool({
       name: `${prefix}_diagnostics`,
       description:
-        "Run a non-invasive capability check on a REMOTE device through eXe: runs a fixed echo command, " +
-        "checks whether a Chromium-family browser is installed, and reports display availability on Linux " +
+        "Run a non-invasive capability check on a REMOTE device through eXe: runs a fixed echo command " +
+        "and reports whether `agent-browser` and `agent-desktop` are installed (with install commands when missing) " +
         "without launching a browser or clicking the desktop.",
       parameters: {
         device: {
