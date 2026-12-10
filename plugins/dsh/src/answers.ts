@@ -69,7 +69,7 @@ export function shellAnswer(device: string, command: string, outcome: Outcome): 
   return answer;
 }
 
-/** The device's image base64 from `view_image` (or screenshot actions), or a reason it cannot be used. */
+/** The device's image base64 from `view_image`, or a reason it cannot be used. */
 export function imageBase64(device: string, label: string, outcome: Outcome): string {
   const body = whole(outcome);
   if (body.ok === false) {
@@ -91,7 +91,7 @@ export function imageBase64(device: string, label: string, outcome: Outcome): st
   return base64;
 }
 
-/** Extracts the output object from a non-shell tool (`browser_control`, `computer_use`, `diagnostics`). */
+/** Extracts the output object from a non-shell tool (`diagnostics`). */
 export function toolOutput(device: string, outcome: Outcome): Record<string, unknown> {
   const body = whole(outcome);
   if (body.ok === false) {

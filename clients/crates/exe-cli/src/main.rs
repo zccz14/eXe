@@ -160,7 +160,23 @@ async fn setup(trust: Vec<String>) -> Result<()> {
         println!("  Next: paste this device address into the caller:");
         println!("        {}", cfg.address()?);
     }
+    print_companion_cli_guidance();
     Ok(())
+}
+
+fn print_companion_cli_guidance() {
+    let browser = exec::find_cli("agent-browser");
+    let desktop = exec::find_cli("agent-desktop");
+    if browser.is_none() || desktop.is_none() {
+        println!();
+        println!("  Optional browser & desktop CLIs (invoked through shell):");
+        if browser.is_none() {
+            println!("        agent-browser : {}", exec::AGENT_BROWSER_INSTALL);
+        }
+        if desktop.is_none() {
+            println!("        agent-desktop : {}", exec::AGENT_DESKTOP_INSTALL);
+        }
+    }
 }
 
 fn allow(cfg: &mut config::Config, addresses: &[String]) -> Result<()> {
@@ -506,15 +522,17 @@ async fn doctor() -> Result<()> {
         diag["shell"]["status"].as_str().unwrap_or("unknown"),
         diag["shell"]["detail"].as_str().unwrap_or("")
     );
-    println!(
-        "browser       {} ({})",
-        diag["browser"]["status"].as_str().unwrap_or("unknown"),
-        diag["browser"]["detail"].as_str().unwrap_or("")
-    );
-    println!(
-        "desktop       {} ({})",
-        diag["desktop"]["status"].as_str().unwrap_or("unknown"),
-        diag["desktop"]["detail"].as_str().unwrap_or("")
-    );
+    for (label, key) in [
+        ("agent-browser", "agent_browser"),
+        ("agent-desktop", "agent_desktop"),
+    ] {
+        let entry = &diag[key];
+        let status = entry["status"].as_str().unwrap_or("unknown");
+        let detail = entry["path"]
+            .as_str()
+            .or_else(|| entry["install"].as_str())
+            .unwrap_or("");
+        println!("{label:<13} {status} ({detail})");
+    }
     Ok(())
 }

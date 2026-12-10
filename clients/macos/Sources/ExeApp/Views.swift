@@ -159,7 +159,7 @@ struct PermissionsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Card(title: "这台 Mac 上，设备进程能做什么") {
-                    Text("App 托管着设备进程，所以这里报告的就是它真实的权限。macOS 的授权只对同一签名身份有效——这正是把设备放进 .app 的原因。")
+                    Text("App 托管着设备进程，所以这里报告的就是它真实的权限（通过 shell 调用 agent-desktop 同样复用此授权；浏览器与桌面操作请安装 brew install agent-browser agent-desktop）。macOS 的授权只对同一签名身份有效——这正是把设备放进 .app 的原因。")
                         .font(.footnote).foregroundStyle(.secondary)
 
                     ForEach(Permission.allCases) { permission in

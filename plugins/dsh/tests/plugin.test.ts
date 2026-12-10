@@ -118,7 +118,7 @@ function render(tools: Map<string, Definition>, name: string, args: unknown, val
 test("six tools, every name prefixed and every schema the registry's kind of schema", () => {
   const { ctx, tools } = harness();
   apply(ctx, Config({}));
-  assert.deepEqual([...tools.keys()], ["exe_devices", "exe_bash", "exe_image", "exe_browser", "exe_computer", "exe_diagnostics"]);
+  assert.deepEqual([...tools.keys()], ["exe_devices", "exe_bash", "exe_image", "exe_diagnostics"]);
   for (const definition of tools.values()) {
     assert.doesNotThrow(() => assertSupportedJsonSchema(definition.output.schema));
     assert.ok(definition.description.length > 80, `${definition.name} needs a description a model can act on`);
@@ -128,7 +128,7 @@ test("six tools, every name prefixed and every schema the registry's kind of sch
 test("the prefix is configuration, because two pools may coexist", () => {
   const { ctx, tools } = harness();
   apply(ctx, Config({ toolPrefix: "box" }));
-  assert.deepEqual([...tools.keys()], ["box_devices", "box_bash", "box_image", "box_browser", "box_computer", "box_diagnostics"]);
+  assert.deepEqual([...tools.keys()], ["box_devices", "box_bash", "box_image", "box_diagnostics"]);
 });
 
 test("a shell command runs on the device and comes back as text", async () => {
@@ -279,89 +279,44 @@ test("a missing caller key fails at call time, with the command that fixes it", 
   await assert.rejects(execute(tools, "exe_bash", { device: "lab", command: "true" }), /exe mcp init/);
 });
 
-test("browser and computer screenshots arrive as image attachments, and diagnostics returns structured status", async () => {
+test("diagnostics returns structured shell and companion CLI status", async () => {
   const simulator = simulateDevice({
     answer: (call) => {
-      if (call.name === "browser_control") return { ok: true, output: { tool: "browser_control", data: PNG } };
-      if (call.name === "computer_use") return { ok: true, output: { tool: "computer_use", action: "screenshot", data: PNG } };
-      if (call.name === "diagnostics") return { ok: true, output: { tool: "diagnostics", shell: { status: "ready", detail: "shell_ok" } } };
-      return { ok: true, output: {} };
-    },
-  });
-  configure(simulator.address);
-  globalThis.fetch = simulator.fetch;
-  const { ctx, tools, saved } = harness();
-  apply(ctx, Config({}));
-
-  const browser = await execute(tools, "exe_browser", { device: "lab", action: "screenshot" });
-  assert.ok(browser.attachment);
-  assert.equal(render(tools, "exe_browser", { device: "lab", action: "screenshot" }, browser)[0]?.type, "image");
-
-  const desktop = await execute(tools, "exe_computer", { device: "lab", action: "screenshot" });
-  assert.ok(desktop.attachment);
-  assert.equal(render(tools, "exe_computer", { device: "lab", action: "screenshot" }, desktop)[0]?.type, "image");
-  assert.equal(saved.length, 2);
-
-  const diag = await execute(tools, "exe_diagnostics", { device: "lab" });
-  assert.equal((diag.diagnostics as { shell: { status: string } }).shell.status, "ready");
-});
-
-test("computer zoom preserves coordinate mapping alongside image attachment, and browser inspect renders compact lines", async () => {
-  const simulator = simulateDevice({
-    answer: (call) => {
-      const args = call.args as { action?: string };
-      if (call.name === "computer_use" && args.action === "zoom") {
+      if (call.name === "diagnostics") {
         return {
           ok: true,
           output: {
-            tool: "computer_use",
-            action: "zoom",
-            media_type: "image/png",
-            data: PNG,
-            region: { x: 100, y: 40, width: 200, height: 100 },
-            scale: { x: 2, y: 2 },
-            coordinate_mapping: "screen_x = region.x + img_x / scale.x; screen_y = region.y + img_y / scale.y",
-          },
-        };
-      }
-      if (call.name === "browser_control" && args.action === "inspect") {
-        return {
-          ok: true,
-          output: {
-            tool: "browser_control",
-            action: "inspect",
-            url: "https://example.com",
-            title: "Example",
-            shown: 1,
-            total: 1,
-            lines: 'e1 button "Continue"',
+            tool: "diagnostics",
+            shell: { status: "ready", detail: "shell_ok" },
+            agent_browser: { status: "not_installed", install: "brew install agent-browser" },
+            agent_desktop: { status: "installed", path: "/opt/homebrew/bin/agent-desktop" },
           },
         };
       }
       return { ok: true, output: {} };
     },
   });
-  configure(simulator.address);
-  globalThis.fetch = simulator.fetch;
-  const { ctx, tools } = harness();
+  const dir = mkdtempSync(join(tmpdir(), "dsh-exe-diag-"));
+  const { ctx, tools } = harness({ configDir: dir });
+  writeCallerConfig(dir, { endpoints: [simulator.base], devices: { lab: simulator.address } });
   apply(ctx, Config({}));
 
-  const zoomed = await execute(tools, "exe_computer", {
-    device: "lab",
-    action: "zoom",
-    x: 100,
-    y: 40,
-    width: 200,
-    height: 100,
-    scale: 2,
-  });
-  assert.ok(zoomed.attachment);
-  const zoomBlocks = render(tools, "exe_computer", { device: "lab", action: "zoom" }, zoomed);
-  assert.equal(zoomBlocks[0]?.type, "image");
-  assert.ok(zoomBlocks[1]?.type === "text" && String((zoomBlocks[1] as { text?: string }).text ?? "").includes("coordinate_mapping"));
+  const diag = (await execute(tools, "exe_diagnostics", { device: "lab" })) as {
+    device: string;
+    diagnostics: {
+      shell: { status: string };
+      agent_browser: { status: string };
+      agent_desktop: { status: string };
+    };
+  };
+  assert.equal(diag.device, "lab");
+  assert.equal(diag.diagnostics.shell.status, "ready");
+  assert.equal(diag.diagnostics.agent_browser.status, "not_installed");
+  assert.equal(diag.diagnostics.agent_desktop.status, "installed");
+  const blocks = render(tools, "exe_diagnostics", { device: "lab" }, diag);
+  assert.equal(blocks[0]?.type, "text");
+  assert.match(blocks[0]?.text as string, /agent_desktop/);
 
-  const inspected = await execute(tools, "exe_browser", { device: "lab", action: "inspect" });
-  const inspectBlocks = render(tools, "exe_browser", { device: "lab", action: "inspect" }, inspected);
-  assert.equal(inspectBlocks[0]?.type, "text");
-  assert.ok(inspectBlocks[0]?.type === "text" && String((inspectBlocks[0] as { text?: string }).text ?? "").includes('e1 button "Continue"'));
+  await simulator.close();
+  rmSync(dir, { recursive: true, force: true });
 });

@@ -4,6 +4,11 @@
 //! no second local permission list. Every verb executes under the device user's
 //! account with bounded output, explicit deadlines, and process-tree cleanup on
 //! timeout or cancellation.
+//!
+//! Browser and desktop automation are intentionally kept out of eXe itself:
+//! call `agent-browser` and `agent-desktop` through `shell`, and read captured
+//! screenshots back with `view_image`.
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -13,15 +18,23 @@ use serde_json::{json, Value};
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use crate::browser::{self, BrowserExecError};
-use crate::computer::{self, ComputerExecError};
 use crate::process::{self, ExecError};
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 const MAX_OUTPUT_BYTES: usize = 10_000_000;
 pub const MAX_VIEW_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
-pub use crate::browser::chromium_executable;
+pub const AGENT_BROWSER_INSTALL: &str = if cfg!(target_os = "macos") {
+    "brew install agent-browser  # or: npm install -g agent-browser (https://github.com/vercel-labs/agent-browser/releases)"
+} else {
+    "npm install -g agent-browser  # or download binary: https://github.com/vercel-labs/agent-browser/releases"
+};
+
+pub const AGENT_DESKTOP_INSTALL: &str = if cfg!(target_os = "macos") {
+    "brew install agent-desktop  # or: npm install -g agent-desktop (https://github.com/vercel-labs/agent-desktop/releases)"
+} else {
+    "npm install -g agent-desktop  # or download binary: https://github.com/vercel-labs/agent-desktop/releases"
+};
 
 fn failure(code: &str, error: &str) -> String {
     json!({ "ok": false, "code": code, "error": error }).to_string()
@@ -64,8 +77,6 @@ pub async fn execute(
     };
     match name {
         "shell" => shell(&args, expires_at, cancel).await,
-        "browser_control" => browser_control(&args, expires_at, cancel).await,
-        "computer_use" => computer_use(&args, expires_at, cancel).await,
         "view_image" => view_image(&args).await,
         "diagnostics" => json!({ "ok": true, "output": diagnostics().await }).to_string(),
         other => failure(
@@ -199,88 +210,85 @@ async fn view_image(args: &Value) -> String {
         "ok": true,
         "output": {
             "tool": "view_image",
-            "data": STANDARD.encode(&bytes),
             "media_type": media_type,
             "bytes": bytes.len(),
+            "data": STANDARD.encode(&bytes),
         }
     })
     .to_string()
 }
 
-// --- browser_control ---------------------------------------------------------
-
-async fn browser_control(
-    args: &Value,
-    expires_at: u64,
-    cancel: &mut watch::Receiver<bool>,
-) -> String {
-    let action = match required_string(args, "action") {
-        Ok(action) => action,
-        Err(error) => return failure("invalid_args", &error.to_string()),
-    };
-    let timeout = match budget(
-        args,
-        browser::DEFAULT_COMMAND_TIMEOUT_SECONDS,
-        expires_at,
-        exe_core::unix_now(),
-    ) {
-        Ok(limit) => limit,
-        Err(error) => return failure("invalid_args", error),
-    };
-    match browser::execute(action, args, timeout, cancel).await {
-        Ok(result) => {
-            let mut output = match result {
-                Value::Object(map) => map,
-                other => {
-                    let mut map = serde_json::Map::new();
-                    map.insert("result".into(), other);
-                    map
-                }
-            };
-            output.insert("tool".into(), json!("browser_control"));
-            output
-                .entry("action".to_owned())
-                .or_insert_with(|| json!(action));
-            json!({ "ok": true, "output": Value::Object(output) }).to_string()
-        }
-        Err(BrowserExecError::Cancelled) => failure("cancelled", "call cancelled by the caller"),
-        Err(BrowserExecError::Failed(error)) => failure("browser_error", &error.to_string()),
-    }
-}
-
-// --- computer_use ------------------------------------------------------------
-
-async fn computer_use(args: &Value, expires_at: u64, cancel: &mut watch::Receiver<bool>) -> String {
-    let action = match required_string(args, "action") {
-        Ok(action) => action,
-        Err(error) => return failure("invalid_args", &error.to_string()),
-    };
-    let limit = match budget(
-        args,
-        computer::DEFAULT_TIMEOUT_SECONDS,
-        expires_at,
-        exe_core::unix_now(),
-    ) {
-        Ok(limit) => limit,
-        Err(error) => return failure("invalid_args", error),
-    };
-    match computer::execute(action, args, limit, cancel).await {
-        Ok((ok, output)) => json!({ "ok": ok, "output": output }).to_string(),
-        Err(ComputerExecError::InvalidArgs(msg)) => failure("invalid_args", &msg),
-        Err(ComputerExecError::Cancelled) => failure("cancelled", "call cancelled by the caller"),
-        Err(ComputerExecError::TimedOut(dur)) => failure(
-            "timeout",
-            &format!("command exceeded {}s and was killed", dur.as_secs()),
-        ),
-        Err(ComputerExecError::Failed { code, message }) => failure(code, &message),
-    }
-}
-
 // --- diagnostics -------------------------------------------------------------
 
-/// Non-invasive capability check: runs only a fixed `echo` test, checks whether
-/// a Chromium-family browser binary exists, and reports display presence on
-/// Linux without launching a browser or clicking the desktop.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Locates an optional companion CLI (`agent-browser`, `agent-desktop`) on PATH
+/// or standard user/Homebrew bin directories without spawning anything.
+pub fn find_cli(name: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    #[cfg(unix)]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            dirs.push(home.join(".local/bin"));
+            dirs.push(home.join(".cargo/bin"));
+        }
+    }
+    #[cfg(windows)]
+    let candidates = [
+        format!("{name}.exe"),
+        format!("{name}.cmd"),
+        name.to_string(),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [name.to_string()];
+
+    for dir in dirs {
+        for candidate in &candidates {
+            let full = dir.join(candidate);
+            if is_executable_file(&full) {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+fn cli_status(name: &str, install: &str) -> Value {
+    match find_cli(name) {
+        Some(path) => json!({
+            "status": "installed",
+            "path": path.display().to_string(),
+        }),
+        None => json!({
+            "status": "not_installed",
+            "install": install,
+        }),
+    }
+}
+
+/// Non-invasive capability check: runs a fixed echo command and checks whether
+/// the optional `agent-browser` and `agent-desktop` CLIs are installed.
 pub async fn diagnostics() -> Value {
     let (_tx, mut cancel) = watch::channel(false);
     let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
@@ -290,29 +298,19 @@ pub async fn diagnostics() -> Value {
         cmd.args(["-c", "echo exe-check"]);
     }
     let shell = match process::output(cmd, Duration::from_secs(5), &mut cancel).await {
-        Ok(output)
-            if output.status.success()
-                && String::from_utf8_lossy(&output.stdout).trim() == "exe-check" =>
+        Ok(out)
+            if out.status.success()
+                && String::from_utf8_lossy(&out.stdout).trim() == "exe-check" =>
         {
             json!({ "status": "ready", "detail": "shell_ok" })
         }
         _ => json!({ "status": "failed", "detail": "shell_failed" }),
     };
-    let browser = if chromium_executable().is_some() {
-        json!({ "status": "not_checked", "detail": "browser_installed" })
-    } else {
-        json!({ "status": "missing_dependency", "detail": "browser_missing" })
-    };
-    let desktop = if cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_none() {
-        json!({ "status": "unsupported", "detail": "no_display" })
-    } else {
-        json!({ "status": "not_checked", "detail": "desktop_permissions" })
-    };
     json!({
         "tool": "diagnostics",
         "shell": shell,
-        "browser": browser,
-        "desktop": desktop,
+        "agent_browser": cli_status("agent-browser", AGENT_BROWSER_INSTALL),
+        "agent_desktop": cli_status("agent-desktop", AGENT_DESKTOP_INSTALL),
         "platform": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "version": env!("CARGO_PKG_VERSION"),
@@ -324,59 +322,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_command_may_ask_for_more_than_a_minute() {
-        let asked = json!({ "command": "true", "timeout_seconds": 900 });
+    fn budget_respects_caller_request_and_envelope_deadline() {
+        assert_eq!(budget(&json!({}), 60, 1000, 900).unwrap().as_secs(), 60);
         assert_eq!(
-            budget(
-                &asked,
-                DEFAULT_TIMEOUT_SECONDS,
-                exe_core::unix_now() + 3600,
-                exe_core::unix_now()
-            )
-            .unwrap(),
-            Duration::from_secs(900)
+            budget(&json!({ "timeout_seconds": 15 }), 60, 1000, 900)
+                .unwrap()
+                .as_secs(),
+            15
         );
+        assert_eq!(
+            budget(&json!({ "timeout_seconds": 300 }), 60, 1000, 950)
+                .unwrap()
+                .as_secs(),
+            50
+        );
+        assert!(budget(&json!({ "timeout_seconds": 0 }), 60, 1000, 900).is_err());
+        assert!(budget(&json!({ "timeout_seconds": "5" }), 60, 1000, 900).is_err());
     }
 
-    #[test]
-    fn the_envelope_is_the_ceiling() {
-        let now = exe_core::unix_now();
-        let asked = json!({ "command": "true", "timeout_seconds": 900 });
-        assert_eq!(
-            budget(&asked, DEFAULT_TIMEOUT_SECONDS, now + 30, now).unwrap(),
-            Duration::from_secs(30)
-        );
-    }
-
-    #[test]
-    fn the_default_stays_at_one_minute() {
-        let now = exe_core::unix_now();
-        assert_eq!(
-            budget(
-                &json!({ "command": "true" }),
-                DEFAULT_TIMEOUT_SECONDS,
-                now + 3600,
-                now
-            )
-            .unwrap(),
-            Duration::from_secs(DEFAULT_TIMEOUT_SECONDS)
-        );
-    }
-
-    #[test]
-    fn a_timeout_must_be_a_positive_integer() {
-        let now = exe_core::unix_now();
-        for bad in [json!(0), json!(-1), json!("soon"), json!(1.5)] {
-            let args = json!({ "command": "true", "timeout_seconds": bad });
-            assert!(
-                budget(&args, DEFAULT_TIMEOUT_SECONDS, now + 3600, now).is_err(),
-                "{bad} was accepted"
-            );
+    #[tokio::test]
+    async fn unknown_tools_including_removed_browser_and_computer_fail_explicitly() {
+        let (_tx, mut cancel) = watch::channel(false);
+        for verb in ["browser_control", "computer_use", "nope"] {
+            let result = execute(verb, "{}", exe_core::unix_now() + 60, &mut cancel).await;
+            let value: Value = serde_json::from_str(&result).unwrap();
+            assert_eq!(value["ok"], false);
+            assert_eq!(value["code"], "unknown_tool");
         }
     }
 
     #[tokio::test]
-    async fn a_timeout_kills_the_command_it_promised_to_kill() {
+    async fn timeout_kills_the_process_tree() {
         let (_tx, mut cancel) = watch::channel(false);
         let args = json!({ "command": "sleep 30", "timeout_seconds": 1 }).to_string();
         let started = std::time::Instant::now();
@@ -488,13 +464,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn diagnostics_checks_shell_without_claiming_browser_or_desktop_ready() {
+    async fn diagnostics_checks_shell_and_reports_companion_clis() {
         let (_tx, mut cancel) = watch::channel(false);
         let result = execute("diagnostics", "{}", exe_core::unix_now() + 60, &mut cancel).await;
         let value: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(value["ok"], true);
         assert_eq!(value["output"]["shell"]["status"], "ready");
-        assert_ne!(value["output"]["browser"]["status"], "ready");
-        assert_ne!(value["output"]["desktop"]["status"], "ready");
+        for key in ["agent_browser", "agent_desktop"] {
+            let status = value["output"][key]["status"].as_str().unwrap_or("");
+            assert!(
+                matches!(status, "installed" | "not_installed"),
+                "{key}: {value}"
+            );
+            if status == "not_installed" {
+                assert!(value["output"][key]["install"].as_str().is_some());
+            } else {
+                assert!(value["output"][key]["path"].as_str().is_some());
+            }
+        }
     }
 }
