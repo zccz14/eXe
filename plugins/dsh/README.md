@@ -51,7 +51,7 @@ exe trust <调用方地址>
 | 工具 | 做什么 |
 |---|---|
 | `exe_devices` | 列出配置里的设备，以及是否已登记、是否在线；输出第一行是调用方地址 |
-| `exe_bash` | 在**远端设备**上执行 shell（`device` / `command` / `cwd` / `timeout_seconds`） |
+| `exe_bash` | 在**远端设备**上执行 shell（`device` / `command` / `cwd` / `env` / `timeout_seconds`） |
 | `exe_image` | 读设备上的图片，作为图片交给模型（截图 → 看） |
 
 工具名带前缀是刻意的：harness 把所有工具拍平成一张表，每个 agent 本来就有自己的

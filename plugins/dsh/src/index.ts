@@ -229,6 +229,11 @@ export function apply(ctx: Context, config: Config): void {
           description: "The command line, run with `sh -c` on the device (`cmd /C` on Windows).",
         },
         cwd: { type: "string", description: "Working directory on the device." },
+        env: {
+          type: "object",
+          additionalProperties: true,
+          description: "Optional environment variables (string key-value map) merged into the command's process environment.",
+        },
         timeout_seconds: {
           type: "integer",
           description: `How long the command may run before the device kills it. Defaults to ${config.defaultTimeoutSeconds}.`,
@@ -260,6 +265,19 @@ export function apply(ctx: Context, config: Config): void {
         }
         const call: Record<string, unknown> = { command: args.command };
         if (args.cwd !== undefined) call.cwd = args.cwd;
+        if (args.env !== undefined) {
+          const env: Record<string, string> = {};
+          for (const [key, value] of Object.entries(args.env)) {
+            if (!key || key.includes("=") || key.includes("\0")) {
+              throw new Error(`env key must be non-empty and cannot contain '=' or NUL, got ${JSON.stringify(key)}`);
+            }
+            if (typeof value !== "string" || value.includes("\0")) {
+              throw new Error(`env value for ${JSON.stringify(key)} must be a string without NUL`);
+            }
+            env[key] = value;
+          }
+          call.env = env;
+        }
         if (args.timeout_seconds !== undefined) call.timeout_seconds = timeout;
         const outcome = await client.call({
           device: addressForDevice(caller, args.device),

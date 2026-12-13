@@ -380,6 +380,11 @@ fn tool_list(prefix: &str, devices: &BTreeMap<String, String>) -> Value {
                     "device": device_schema,
                     "command": { "type": "string", "description": "The command line, run with `sh -c` (or `cmd /C` on Windows)." },
                     "cwd": { "type": "string", "description": "Working directory on the device." },
+                    "env": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Optional environment variables merged into the command's process environment."
+                    },
                     "timeout_seconds": {
                         "type": "integer",
                         "minimum": 1,
@@ -427,6 +432,39 @@ fn tool_list(prefix: &str, devices: &BTreeMap<String, String>) -> Value {
 
 fn failed(text: impl Into<String>) -> Value {
     json!({ "content": [{ "type": "text", "text": text.into() }], "isError": true })
+}
+
+fn build_shell_call(args: &Value) -> Result<(&str, Value, u64)> {
+    let Some(command) = args.get("command").and_then(Value::as_str) else {
+        bail!("`command` is required");
+    };
+    let mut call_args = json!({ "command": command });
+    if let Some(cwd) = args.get("cwd").and_then(Value::as_str) {
+        call_args["cwd"] = json!(cwd);
+    }
+    if let Some(env) = args.get("env") {
+        let Some(map) = env.as_object() else {
+            bail!("`env` must be a JSON object mapping string keys to string values");
+        };
+        for (key, value) in map {
+            if key.is_empty() || key.contains('=') || key.contains('\0') {
+                bail!("`env` key must be non-empty and cannot contain '=' or NUL");
+            }
+            let Some(val) = value.as_str() else {
+                bail!("`env` value for `{key}` must be a string");
+            };
+            if val.contains('\0') {
+                bail!("`env` value for `{key}` cannot contain NUL");
+            }
+        }
+        call_args["env"] = env.clone();
+    }
+    let mut ttl = DEFAULT_TTL_SECONDS;
+    if let Some(seconds) = args.get("timeout_seconds").and_then(Value::as_u64) {
+        call_args["timeout_seconds"] = json!(seconds);
+        ttl = seconds.saturating_add(60).min(MAX_TTL_SECONDS);
+    }
+    Ok((command, call_args, ttl))
 }
 
 fn address_of(config: &Config, device: &str) -> Result<String> {
@@ -477,18 +515,10 @@ async fn call_tool(caller: &Caller, name: &str, args: &Value, cancel: Arc<Atomic
     };
 
     if name == format!("{prefix}_bash") {
-        let Some(command) = args.get("command").and_then(Value::as_str) else {
-            return failed("`command` is required");
+        let (command, call_args, ttl) = match build_shell_call(args) {
+            Ok(built) => built,
+            Err(error) => return failed(format!("exe: {error}")),
         };
-        let mut call_args = json!({ "command": command });
-        if let Some(cwd) = args.get("cwd").and_then(Value::as_str) {
-            call_args["cwd"] = json!(cwd);
-        }
-        let mut ttl = DEFAULT_TTL_SECONDS;
-        if let Some(seconds) = args.get("timeout_seconds").and_then(Value::as_u64) {
-            call_args["timeout_seconds"] = json!(seconds);
-            ttl = seconds.saturating_add(60).min(MAX_TTL_SECONDS);
-        }
         return match caller.call(&address, "shell", call_args, ttl, cancel).await {
             Ok(outcome) => shell_result(device, command, outcome),
             Err(error) => failed(format!("exe: {error}")),
@@ -904,6 +934,27 @@ mod tests {
         assert_eq!(result["structuredContent"]["truncated"], false);
         let text = result["content"][0]["text"].as_str().unwrap();
         assert_eq!(text, "[box] $ printf hello\nexit 0\nhello");
+    }
+
+    #[test]
+    fn exe_bash_exposes_and_forwards_optional_env() {
+        let tools = tool_list("exe", &BTreeMap::new());
+        let env_schema = &tools[1]["inputSchema"]["properties"]["env"];
+        assert_eq!(env_schema["type"], "object");
+        assert_eq!(env_schema["additionalProperties"]["type"], "string");
+
+        let args = json!({
+            "command": "echo hi",
+            "env": { "FOO": "bar" }
+        });
+        let (command, call_args, ttl) = build_shell_call(&args).unwrap();
+        assert_eq!(command, "echo hi");
+        assert_eq!(call_args["env"], json!({ "FOO": "bar" }));
+        assert_eq!(ttl, DEFAULT_TTL_SECONDS);
+
+        assert!(build_shell_call(&json!({ "command": "echo hi", "env": "nope" })).is_err());
+        assert!(build_shell_call(&json!({ "command": "echo hi", "env": { "A": 1 } })).is_err());
+        assert!(build_shell_call(&json!({ "command": "echo hi", "env": { "A=B": "1" } })).is_err());
     }
 
     #[test]

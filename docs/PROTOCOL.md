@@ -234,7 +234,7 @@ eXe 不做审计、不做归档，也不替任何一方留档：要留历史，�
 
 | 动词 | 能力 | 参数与说明 |
 |---|---|---|
-| `shell` | 平台 shell（Unix `sh -c` / Windows `cmd /C`） | `command`、可选 `cwd` / `timeout_seconds`（缺省 60 s）；超时或取消时终止整个进程树 |
+| `shell` | 平台 shell（Unix `sh -c` / Windows `cmd /C`） | `command`、可选 `cwd` / `env`（`Record<string, string>`，合并进子进程环境）/ `timeout_seconds`（缺省 60 s）；超时或取消时终止整个进程树 |
 | `view_image` | 原生读取图片文件 | `path`；按魔数校验仅允许 PNG / JPEG / WebP / GIF，上限 4 MiB，返回 `{ data, media_type, bytes }` |
 | `diagnostics` | 非侵入式能力自检 | 无参数；跑固定 `echo` 测试，并检查设备是否已安装 `agent-browser` / `agent-desktop`（未安装时返回安装指引），不启动浏览器也不操作桌面 |
 
