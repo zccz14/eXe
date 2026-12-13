@@ -94,7 +94,7 @@ phone   = "<设备地址>"
 | 工具 | 做什么 |
 |---|---|
 | `exe_devices` | 列出设备，以及它们是否已登记、是否在线 |
-| `exe_bash` | 在**远端设备**上执行 shell（`device` / `command` / `cwd` / `timeout_seconds`） |
+| `exe_bash` | 在**远端设备**上执行 shell（`device` / `command` / `cwd` / `env` / `timeout_seconds`） |
 | `exe_image` | 原生读设备上的图片（PNG/JPEG/WebP/GIF，≤ 4 MiB），作为图片交给模型 |
 | `exe_diagnostics` | 非侵入式检查远端设备 shell 以及 `agent-browser` / `agent-desktop` 安装状态与指引 |
 

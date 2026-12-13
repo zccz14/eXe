@@ -114,6 +114,29 @@ fn required_string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 
 // --- shell -------------------------------------------------------------------
 
+fn parse_env(args: &Value) -> std::result::Result<Vec<(&str, &str)>, String> {
+    let Some(value) = args.get("env") else {
+        return Ok(Vec::new());
+    };
+    let Some(map) = value.as_object() else {
+        return Err("env must be a JSON object mapping string keys to string values".to_owned());
+    };
+    let mut envs = Vec::with_capacity(map.len());
+    for (key, raw) in map {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err("env key must be non-empty and cannot contain '=' or NUL".to_owned());
+        }
+        let Some(val) = raw.as_str() else {
+            return Err(format!("env value for `{key}` must be a string"));
+        };
+        if val.contains('\0') {
+            return Err(format!("env value for `{key}` cannot contain NUL"));
+        }
+        envs.push((key.as_str(), val));
+    }
+    Ok(envs)
+}
+
 /// Runs `command` through the platform shell (`sh -c` on Unix, `cmd /C` on Windows).
 async fn shell(args: &Value, expires_at: u64, cancel: &mut watch::Receiver<bool>) -> String {
     let Some(command) = args.get("command").and_then(Value::as_str) else {
@@ -128,6 +151,10 @@ async fn shell(args: &Value, expires_at: u64, cancel: &mut watch::Receiver<bool>
         Ok(limit) => limit,
         Err(error) => return failure("invalid_args", error),
     };
+    let envs = match parse_env(args) {
+        Ok(envs) => envs,
+        Err(error) => return failure("invalid_args", &error),
+    };
     let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
     if cfg!(windows) {
         cmd.arg("/C").arg(command);
@@ -137,6 +164,7 @@ async fn shell(args: &Value, expires_at: u64, cancel: &mut watch::Receiver<bool>
     if let Some(dir) = args.get("cwd").and_then(Value::as_str) {
         cmd.current_dir(dir);
     }
+    cmd.envs(envs);
     match process::output(cmd, limit, cancel).await {
         Ok(output) => {
             let stdout_bytes = output.stdout.len().min(MAX_OUTPUT_BYTES);
@@ -387,6 +415,71 @@ mod tests {
         assert_eq!(value["output"]["exit_code"], 3);
         assert_eq!(value["output"]["stdout"], "out\n");
         assert_eq!(value["output"]["stderr"], "err\n");
+    }
+
+    #[test]
+    fn parse_env_validates_keys_and_string_values() {
+        assert!(parse_env(&json!({})).unwrap().is_empty());
+        assert!(parse_env(&json!({ "env": {} })).unwrap().is_empty());
+        let args = json!({ "env": { "EXE_TEST_A": "alpha", "EXE_TEST_EMPTY": "" } });
+        let parsed = parse_env(&args).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.contains(&("EXE_TEST_A", "alpha")));
+        assert!(parsed.contains(&("EXE_TEST_EMPTY", "")));
+
+        for invalid in [
+            json!(null),
+            json!([]),
+            json!("A=1"),
+            json!(42),
+            json!({ "A": 1 }),
+            json!({ "A": true }),
+            json!({ "A": null }),
+            json!({ "": "empty-key" }),
+            json!({ "BAD=KEY": "val" }),
+            json!({ "BAD\0KEY": "val" }),
+            json!({ "OK": "bad\0val" }),
+        ] {
+            assert!(
+                parse_env(&json!({ "env": invalid })).is_err(),
+                "expected error for {invalid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_injects_optional_env_and_rejects_invalid_env() {
+        let (_tx, mut cancel) = watch::channel(false);
+        let command = if cfg!(windows) {
+            "echo %EXE_TEST_A%:%EXE_TEST_B%"
+        } else {
+            r#"printf '%s:%s:%s' "$EXE_TEST_A" "$EXE_TEST_B" "${EXE_TEST_EMPTY+set}""#
+        };
+        let args = json!({
+            "command": command,
+            "env": {
+                "EXE_TEST_A": "alpha",
+                "EXE_TEST_B": "beta-123",
+                "EXE_TEST_EMPTY": ""
+            }
+        })
+        .to_string();
+        let result = execute("shell", &args, exe_core::unix_now() + 60, &mut cancel).await;
+        let value: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(value["ok"], true, "{value}");
+        assert_eq!(value["output"]["exit_code"], 0);
+        let expected = if cfg!(windows) {
+            "alpha:beta-123"
+        } else {
+            "alpha:beta-123:set"
+        };
+        assert_eq!(value["output"]["stdout"].as_str().unwrap().trim(), expected);
+
+        let bad_args = json!({ "command": "echo hi", "env": { "BAD": 123 } }).to_string();
+        let bad = execute("shell", &bad_args, exe_core::unix_now() + 60, &mut cancel).await;
+        let bad: Value = serde_json::from_str(&bad).unwrap();
+        assert_eq!(bad["ok"], false);
+        assert_eq!(bad["code"], "invalid_args");
     }
 
     #[test]

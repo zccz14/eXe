@@ -131,6 +131,33 @@ test("the prefix is configuration, because two pools may coexist", () => {
   assert.deepEqual([...tools.keys()], ["box_devices", "box_bash", "box_image", "box_diagnostics"]);
 });
 
+test("exe_bash forwards optional env and rejects non-string env values", async () => {
+  let receivedArgs: Record<string, unknown> | undefined;
+  const simulator = simulateDevice({
+    answer: (call) => {
+      receivedArgs = call.args;
+      return { ok: true, output: { tool: "shell", exit_code: 0, stdout: "ok\n", stderr: "" } };
+    },
+  });
+  configure(simulator.address);
+  globalThis.fetch = simulator.fetch;
+  const { ctx, tools } = harness();
+  apply(ctx, Config({}));
+
+  const value = await execute(tools, "exe_bash", {
+    device: "lab",
+    command: "echo $FOO",
+    env: { FOO: "bar", EMPTY: "" },
+  });
+  assert.equal(value.exit_code, 0);
+  assert.deepEqual(receivedArgs?.env, { FOO: "bar", EMPTY: "" });
+
+  await assert.rejects(
+    execute(tools, "exe_bash", { device: "lab", command: "true", env: { BAD: 123 } }),
+    /must be a string/,
+  );
+});
+
 test("a shell command runs on the device and comes back as text", async () => {
   const simulator = simulateDevice({
     answer: () => ({ ok: true, output: { tool: "shell", exit_code: 0, stdout: "hi\n", stderr: "" } }),

@@ -116,6 +116,14 @@ async function main() {
     assert.equal(cwdResult.opened.ok, true);
     assert.ok(cwdResult.opened.output.stdout.trim().length > 0, "cwd is honoured");
 
+    const withEnv = await browser.call(base, deviceAddress, "shell", {
+      command: 'printf "%s" "$EXE_SMOKE_TOKEN"',
+      env: { EXE_SMOKE_TOKEN: "env-ok" },
+    });
+    const withEnvResult = await settle(withEnv.call.call_id);
+    assert.equal(withEnvResult.opened.ok, true);
+    assert.equal(withEnvResult.opened.output.stdout, "env-ok", "env is injected");
+
     // Adding a caller is a file edit, not a restart: this writes the config
     // directly (no `exe trust`, no signal), and the running device must notice,
     // re-register, and then actually run what the new caller signs.

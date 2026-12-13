@@ -127,6 +127,14 @@ async function main() {
     assert.equal(ran.structuredContent.stdout, "mcp-smoke");
     assert.ok(ran.content[0].text.includes("mcp-smoke"));
 
+    const withEnv = await rpc("tools/call", {
+      name: "exe_bash",
+      arguments: { device: "box", command: 'printf "%s" "$EXE_MCP_TOKEN"', env: { EXE_MCP_TOKEN: "mcp-env-ok" } },
+    });
+    assert.notEqual(withEnv.isError, true, JSON.stringify(withEnv));
+    assert.equal(withEnv.structuredContent.exit_code, 0);
+    assert.equal(withEnv.structuredContent.stdout, "mcp-env-ok");
+
     // Time is an argument now: the caller asks for two seconds and gets them.
     const slow = await rpc("tools/call", { name: "exe_bash", arguments: { device: "box", command: "sleep 5", timeout_seconds: 2 } });
     assert.equal(slow.isError, true);
