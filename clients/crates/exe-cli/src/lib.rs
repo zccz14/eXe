@@ -8,4 +8,5 @@ pub mod mcp;
 pub mod process;
 pub mod run;
 pub mod service;
+pub mod shell_env;
 pub mod update;
