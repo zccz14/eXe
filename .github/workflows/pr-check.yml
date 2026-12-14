@@ -161,7 +161,7 @@ jobs:
       - name: Install sutra
         run: curl -fsSL https://github.com/zccz14/sutra/releases/download/rolling/install.sh | sh
       - name: Check Sutra contracts
-        run: ~/.local/bin/sutra check
+        run: PATH="$HOME/.local/bin:$PATH" sutra check
 
   pr-check:
     name: pr-check
