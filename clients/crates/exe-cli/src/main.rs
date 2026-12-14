@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use exe::{config, exec, lock, logs, mcp, run, service, update};
+use exe::{audit, config, exec, lock, logs, mcp, run, service, update};
 use exe_core::protocol::request_headers;
 use exe_core::{parse_address, Identity};
 use std::io::IsTerminal;
@@ -15,6 +15,7 @@ USAGE:
     exe status               Address, trust list, service state and what the relay sees.
     exe trust <address>      Allow calls signed by this address (hot: no restart).
     exe untrust <address>    Stop allowing calls from this address (hot).
+    exe stats [--json]       Local call statistics and authorization history.
     exe logs [-f]            Read the device log; -f follows it.
     exe start | stop | restart
     exe upgrade [--check]    Move to the newest release now. The device does this
@@ -54,6 +55,7 @@ async fn main() -> Result<()> {
         "status" => status().await,
         "trust" => trust_command(args[1..].to_vec()),
         "untrust" => untrust_command(args[1..].to_vec()),
+        "stats" => stats_command(&args[1..]),
         "logs" => logs_command(args.get(1).map(String::as_str) == Some("-f")),
         "start" => service::start(),
         "stop" => service::stop(),
@@ -120,8 +122,11 @@ async fn main() -> Result<()> {
 async fn setup(trust: Vec<String>) -> Result<()> {
     let (mut cfg, created) = config::load_or_create()?;
     if !trust.is_empty() {
-        allow(&mut cfg, &trust)?;
+        let added = allow(&mut cfg, &trust)?;
         config::save(&cfg)?;
+        for address in &added {
+            audit::record_auth(audit::AuthAction::Grant, address, "cli");
+        }
     }
     announce(&cfg, created);
 
@@ -179,25 +184,43 @@ fn print_companion_cli_guidance() {
     }
 }
 
-fn allow(cfg: &mut config::Config, addresses: &[String]) -> Result<()> {
+fn allow(cfg: &mut config::Config, addresses: &[String]) -> Result<Vec<String>> {
+    let mut added = Vec::new();
     for address in addresses {
         parse_address(address).map_err(|_| anyhow::anyhow!("`{address}` is not an eXe address"))?;
         if !cfg.trust.contains(address) {
             cfg.trust.push(address.clone());
+            added.push(address.clone());
         }
     }
-    Ok(())
+    Ok(added)
+}
+
+fn split_source_flag(mut args: Vec<String>) -> Result<(String, Vec<String>)> {
+    let mut source = "cli".to_owned();
+    while let Some(pos) = args.iter().position(|arg| arg == "--source") {
+        if pos + 1 >= args.len() {
+            bail!("--source needs a value");
+        }
+        source = args.remove(pos + 1);
+        args.remove(pos);
+    }
+    Ok((source, args))
 }
 
 /// Adding a caller is hot: the running device re-reads its list and re-registers,
 /// so the relay's copy of `trust` is fresh without anyone restarting anything.
-fn trust_command(addresses: Vec<String>) -> Result<()> {
+fn trust_command(raw_args: Vec<String>) -> Result<()> {
+    let (source, addresses) = split_source_flag(raw_args)?;
     if addresses.is_empty() {
-        bail!("usage: exe trust <address> [address...]");
+        bail!("usage: exe trust [--source <name>] <address> [address...]");
     }
     let (mut cfg, _) = config::load_or_create()?;
-    allow(&mut cfg, &addresses)?;
+    let added = allow(&mut cfg, &addresses)?;
     config::save(&cfg)?;
+    for address in &added {
+        audit::record_auth(audit::AuthAction::Grant, address, &source);
+    }
     println!("trust = {:?}", cfg.trust);
     match signal_reload() {
         Some(pid) => println!("Reloaded the running device (pid {pid})."),
@@ -208,22 +231,75 @@ fn trust_command(addresses: Vec<String>) -> Result<()> {
 
 /// The other half of `trust`, and the one the threat model leans on: revocation
 /// is local, immediate, and never something the relay can do.
-fn untrust_command(addresses: Vec<String>) -> Result<()> {
+fn untrust_command(raw_args: Vec<String>) -> Result<()> {
+    let (source, addresses) = split_source_flag(raw_args)?;
     if addresses.is_empty() {
-        bail!("usage: exe untrust <address> [address...]");
+        bail!("usage: exe untrust [--source <name>] <address> [address...]");
     }
     let (mut cfg, _) = config::load_or_create()?;
-    let before = cfg.trust.len();
-    cfg.trust.retain(|entry| !addresses.contains(entry));
-    if cfg.trust.len() == before {
+    let mut removed = Vec::new();
+    cfg.trust.retain(|entry| {
+        if addresses.contains(entry) {
+            removed.push(entry.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if removed.is_empty() {
         println!("None of those addresses were allowed.");
     }
     config::save(&cfg)?;
+    for address in &removed {
+        audit::record_auth(audit::AuthAction::Revoke, address, &source);
+    }
     println!("trust = {:?}", cfg.trust);
     match signal_reload() {
         Some(pid) => println!("Reloaded the running device (pid {pid})."),
         None => println!("No device is running; it will pick this up when it starts."),
     }
+    Ok(())
+}
+
+fn stats_command(args: &[String]) -> Result<()> {
+    let json_mode = args.iter().any(|arg| arg == "--json");
+    let report = audit::load_stats(exe_core::unix_now(), 50);
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    let t = &report.totals;
+    println!(
+        "calls         total={} ok={} failed={} cancelled={} rejected={}",
+        t.all, t.ok, t.failed, t.cancelled, t.rejected
+    );
+    println!(
+        "window        last_24h={} last_7d={} avg_duration={}ms",
+        t.last_24h, t.last_7d, t.avg_duration_ms
+    );
+    if !report.by_tool.is_empty() {
+        println!("tools:");
+        for tool in &report.by_tool {
+            println!(
+                "  {:<14} total={} ok={} failed={} cancelled={} avg={}ms",
+                tool.tool, tool.total, tool.ok, tool.failed, tool.cancelled, tool.avg_duration_ms
+            );
+        }
+    }
+    if !report.by_caller.is_empty() {
+        println!("callers:");
+        for caller in &report.by_caller {
+            println!(
+                "  {} total={} ok={} failed={} rejected={}",
+                caller.caller, caller.total, caller.ok, caller.failed, caller.rejected
+            );
+        }
+    }
+    println!(
+        "auth_events   {} recent (see `{}`)",
+        report.auth_events.len(),
+        audit::auth_events_path().display()
+    );
     Ok(())
 }
 
@@ -261,6 +337,8 @@ fn uninstall(purge: bool) -> Result<()> {
             config::config_path(),
             mcp::path(),
             logs::path(),
+            audit::auth_events_path(),
+            audit::call_events_path(),
             config::config_dir().join("run.lock"),
         ] {
             if path.exists() {
