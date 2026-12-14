@@ -164,6 +164,8 @@ async fn shell(args: &Value, expires_at: u64, cancel: &mut watch::Receiver<bool>
     if let Some(dir) = args.get("cwd").and_then(Value::as_str) {
         cmd.current_dir(dir);
     }
+    let base_env = crate::shell_env::base_env();
+    cmd.envs(base_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     cmd.envs(envs);
     match process::output(cmd, limit, cancel).await {
         Ok(output) => {
@@ -269,7 +271,7 @@ fn is_executable_file(path: &Path) -> bool {
 /// Locates an optional companion CLI (`agent-browser`, `agent-desktop`) on PATH
 /// or standard user/Homebrew bin directories without spawning anything.
 pub fn find_cli(name: &str) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+    let mut dirs: Vec<PathBuf> = crate::shell_env::effective_path()
         .map(|paths| std::env::split_paths(&paths).collect())
         .unwrap_or_default();
     #[cfg(unix)]
@@ -480,6 +482,21 @@ mod tests {
         let bad: Value = serde_json::from_str(&bad).unwrap();
         assert_eq!(bad["ok"], false);
         assert_eq!(bad["code"], "invalid_args");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_caller_env_overrides_base_env_path() {
+        let (_tx, mut cancel) = watch::channel(false);
+        let args = json!({
+            "command": r#"printf '%s' "$PATH""#,
+            "env": { "PATH": "/custom/only:/usr/bin:/bin" }
+        })
+        .to_string();
+        let result = execute("shell", &args, exe_core::unix_now() + 60, &mut cancel).await;
+        let value: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(value["ok"], true, "{value}");
+        assert_eq!(value["output"]["stdout"], "/custom/only:/usr/bin:/bin");
     }
 
     #[test]

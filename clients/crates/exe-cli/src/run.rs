@@ -319,8 +319,14 @@ pub async fn run(config: Config) -> Result<()> {
         });
     }
 
-    // Startup probe before first connection.
-    let mut probed = candidates::choose(&http, &selector).await.is_some();
+    // Initialise the user's shell environment once in parallel with the initial
+    // relay probe so `sh -c` calls inherit Homebrew, language managers, and
+    // locale even when launchd / systemd started the daemon with a bare PATH.
+    let (_, chosen) = tokio::join!(
+        crate::shell_env::init(),
+        candidates::choose(&http, &selector)
+    );
+    let mut probed = chosen.is_some();
     let client = Client {
         http: http.clone(),
         stream_http,
