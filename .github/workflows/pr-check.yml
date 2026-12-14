@@ -153,9 +153,19 @@ jobs:
           name: exe-android-arm64
           path: clients/target/aarch64-linux-android/release/libexe_mobile.so
 
+  sutra:
+    name: sutra (contract coverage & limits)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install sutra
+        run: curl -fsSL https://github.com/zccz14/sutra/releases/download/rolling/install.sh | sh
+      - name: Check Sutra contracts
+        run: ~/.local/bin/sutra check
+
   pr-check:
     name: pr-check
-    needs: [worker, rust, integration, app-macos, app-windows, app-linux]
+    needs: [worker, rust, integration, app-macos, app-windows, app-linux, sutra]
     runs-on: ubuntu-latest
     steps:
       - run: echo "all required checks passed"
