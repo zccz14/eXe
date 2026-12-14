@@ -36,7 +36,7 @@ export function DownloadCard() {
   const data = releases.data;
   const assets = data?.assets ?? [];
   const assetByName = (name: string) => assets.find((asset) => asset.name === name);
-  const availableApps = DESKTOP_APPS.filter((item) => assetByName(`eXe-${item.target}.${item.ext}`));
+  const availableApps = DESKTOP_APPS.filter((item) => assetByName(`exe-app-${item.target}.${item.ext}`));
   const availableCli = CLI_TARGETS.filter((item) => assetByName(`exe-${item.target}.${item.ext}`));
 
   return (
@@ -56,7 +56,7 @@ export function DownloadCard() {
           </div>
           <div className="flex flex-wrap gap-2">
             {availableApps.map(({ target, label, stack, ext }) => {
-              const archive = assetByName(`eXe-${target}.${ext}`)!;
+              const archive = assetByName(`exe-app-${target}.${ext}`)!;
               const checksum = assetByName(`${archive.name}.sha256`);
               return (
                 <div key={target} className="flex min-w-[12.5rem] flex-col gap-1 rounded-lg border border-foreground/20 bg-muted/30 px-3 py-2.5">
