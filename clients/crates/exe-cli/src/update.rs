@@ -365,28 +365,27 @@ fn supervised() -> bool {
 /// are otherwise indistinguishable from inside (`service::state()` is
 /// "not installed" for both).
 fn hosted_by_app() -> bool {
-    if std::env::var("EXE_HOSTED_BY_APP")
-        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-    {
-        return true;
-    }
+    let by_env = std::env::var("EXE_HOSTED_BY_APP")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     #[cfg(target_os = "macos")]
     {
-        let parent = unsafe { libc::getppid() };
-        std::process::Command::new("ps")
-            .args(["-o", "comm=", "-p", &parent.to_string()])
-            .output()
-            .ok()
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-            .map(|command| {
-                command.ends_with("exe.app/Contents/MacOS/exe-app")
-                    || command.ends_with("eXe.app/Contents/MacOS/exe-app")
-            })
-            .unwrap_or(false)
+        by_env || {
+            let parent = unsafe { libc::getppid() };
+            std::process::Command::new("ps")
+                .args(["-o", "comm=", "-p", &parent.to_string()])
+                .output()
+                .ok()
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                .map(|command| {
+                    command.ends_with("exe.app/Contents/MacOS/exe-app")
+                        || command.ends_with("eXe.app/Contents/MacOS/exe-app")
+                })
+                .unwrap_or(false)
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        by_env
     }
 }
 
