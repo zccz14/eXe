@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=eXe
+Comment=eXe Native Desktop Client & Control Panel
+Exec=exe-app
+Icon=network-transmit-receive-symbolic
+Terminal=false
+Categories=Utility;System;
+StartupWMClass=io.ntnl.exe
