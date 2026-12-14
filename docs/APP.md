@@ -1,68 +1,44 @@
-# macOS 桌面客户端（`clients/macos`）
+# 原生桌面客户端（默认 Client）
 
-一个 SwiftUI 外壳，**托管**设备进程。它不是第二个实现：协议、密码学、中继全都还是
-`exe` 二进制干的活，App 只做四件事——托管进程、读写同一份配置、报状态、查权限。
+个人电脑上，eXe 的**默认客户端是各平台原生编写的桌面应用**：常驻系统托盘（状态栏），点击托盘图标弹出轻量状态与快捷操作面板，并可打开完整原生控制面板。
+
+每个平台都用对应操作系统的原生语言和官方 UI SDK 编写，不包 Electron/WebView，界面会随着系统 SDK 与操作系统版本演进而自动更新：
+
+| 平台 | 目录 | 原生语言与 SDK | 系统托盘与弹出 UI | 系统权限检测与唤起 |
+|---|---|---|---|---|
+| **macOS** | `clients/macos/` | **Swift + SwiftUI + AppKit** | `MenuBarExtra` (`.menuBarExtraStyle(.window)`) 原生状态栏弹窗 | 屏幕录制 (`CGRequestScreenCaptureAccess`)、辅助功能 (`AXIsProcessTrustedWithOptions` 弹窗)、输入监控 (`CGRequestListenEventAccess`)、自动化 (System Events)、完全磁盘访问；支持「试一下」实测 |
+| **Windows** | `clients/windows/` | **C# + WPF (.NET 9 `ThemeMode="System"`)** | `NotifyIcon` 托盘图标 + 右下角原生 Fluent 快捷面板 | 交互式桌面会话、实测屏幕采集、管理员 UAC 状态与一键 `runas` 提权、开机自启注册表、防火墙/隐私系统设置 |
+| **Linux** | `clients/linux/` | **C + GTK4 + libadwaita** | 原生 `GDBus` `org.kde.StatusNotifierItem` + 快捷控制窗口 | Wayland/X11 会话、XDG Desktop Portal (`ScreenCast`) 检测与唤起、`/dev/uinput`、密钥 `0600` 一键修复、XDG Autostart |
+
+## 单一事实源：App 只做托管与呈现
+
+桌面客户端**不是第二套协议实现**：加密、签名、SSE 中继与命令执行仍然完全由内置的 `exe` 核心二进制完成。桌面 App 负责：
+
+1. **托管 `exe run` 进程**：启动时自动生成本机密钥（`exe init`），注入 `EXE_HOSTED_BY_APP=1` 让核心自动升级无缝交接，关闭窗口收到托盘不中断在线状态；支持一键从旧 CLI 后台服务（launchd / schtasks / systemd）接手。
+2. **授权管理与授权变更记录**：所有增删调用方走 `exe trust --source app` / `exe untrust --source app`，写入 `~/.config/exe/auth-events.jsonl` 并热生效。
+3. **调用统计**：读取 `exe stats --json`（源自本地有界 `~/.config/exe/call-events.jsonl`），呈现累计调用、24h/7d 活跃、成功/失败/取消/验签拒绝数、平均耗时、按工具与调用方分布及最近调用流水。
+4. **系统权限检测与授权唤起**：主动检测各平台桌面控制所需的系统权限与辅助 CLI（`agent-browser` / `agent-desktop`），缺失时在托盘与控制面板醒目提示并直接唤起系统原生授权。
+
+## 本地构建
 
 ```sh
-scripts/build-app.sh          # → dist/exe.app
-open dist/exe.app
+# macOS → dist/eXe.app（内置 exe 二进制，固定 Bundle ID: io.ntnl.exe）
+scripts/build-app.sh
+open dist/eXe.app
+
+# Windows (PowerShell) → dist/windows-x86_64/eXe.exe
+./scripts/build-windows-app.ps1
+
+# Linux (需要 libgtk-4-dev libadwaita-1-dev libjson-glib-dev) → dist/linux-x86_64/exe-app
+./scripts/build-linux-app.sh
 ```
 
-## 为什么是 App 托管，而不是 launchd
+## 无头服务器与容器
 
-macOS 的授权（屏幕录制、辅助功能、输入监控……）**按代码签名身份记账**。现在的 CLI 是
-adhoc 签名，标识里带着构建哈希：
+无图形会话的服务器与容器继续使用裸 CLI：
 
+```sh
+curl -fsSL https://exe.ntnl.io/install.sh | sh
+exe
+exe stats
 ```
-v0.6.2: Identifier=exe-4e4c2b2de15bcc75
-v0.6.3: Identifier=exe-82202fde390d6191
-```
-
-对系统来说这是两个不同的程序，于是每次升级授权都作废、重新弹框、重新"退出并重新打开"。
-
-把设备放进 `.app`（固定 `CFBundleIdentifier=io.ntnl.exe`），授权就挂在一个稳定的身份上：
-
-- 权限窗口报告的就是**真正跑命令的那个进程**的权限（App 是它的宿主 / responsible process）
-- 升级本身不再改变身份
-
-代价：设备只在 App 运行时在线。个人 Mac 上这是对的（桌面自动化本来就要求用户的图形会话）；
-服务器继续用 `exe` + launchd。
-
-两种模式可以切换，但**切换要彻底**：设备页的「从系统服务接手」跑的是 `exe uninstall`，
-不是 `exe stop`。区别是有原因的——LaunchAgent 的 plist 里写着 `RunAtLoad`，`stop` 只是
-这一次 bootout，下次登录 launchd 会把地址抢回去，然后 App 变成起不来的那一个。
-`uninstall` 去掉服务但保留钥匙和 trust；想交回 launchd，再跑一次 `exe` 就装回来了。
-
-## 常驻：登录时自动启动
-
-App 是宿主，所以它得在登录后自己回来，否则地址在有人打开窗口之前都是离线的。设备页有一个
-「登录时自动启动」开关，走 `SMAppService.mainApp`——把 App 自己登记成登录项，而不是再写一个
-LaunchAgent：
-
-- 登录时被拉起来的是同一个 bundle（`io.ntnl.exe`），TCC 记得的就是它
-- adhoc 签名也能登记（本机实测 `notRegistered → enabled → notRegistered` 全程无报错）
-- 状态会如实显示：系统要求你在「登录项」里手动允许时，开关旁边会出现「打开登录项设置」
-- **默认开，并且每次启动都对一遍**：它替换掉的 launchd 服务本来是常驻的，一个「重启后要有人来点开窗口」的
-  宿主是倒退。而且 adhoc 签名每次构建都变，系统可能悄悄把登记丢掉，所以 `enabled` 之外的状态都会重登一次；
-  只有你亲手关掉（`loginItemDisabled`）才不再自动打开
-
-> 仍然没有解决的一件事：**签名**。本机 adhoc 能跑，但要让授权跨版本存活、要分发给别人，
-> 需要 Developer ID 证书 + 公证。这一步只影响分发，不影响架构——bundle id 已经固定好了。
-
-## 四个页面
-
-| 页面 | 做什么 |
-|---|---|
-| 设备 | 本机地址、谁在托管、启动/停止/重启、登录时自动启动、设备日志（同时落 `~/Library/Logs/eXe/app.log`） |
-| 调用方 | `trust` 列表增删；写完后设备 2 秒内自己发现，不用重启 |
-| 权限 | 屏幕录制 / 辅助功能 / 输入监控 / 自动化 / 完全磁盘访问：状态、去授权、**试一下** |
-| MCP | 调用方地址、工具前缀、设备表编辑、harness 配置片段一键复制 |
-
-「试一下」不是多余的按钮：`CGPreflightScreenCaptureAccess()` 说 true 而实际截图仍然失败，
-是这几代系统上真实存在的情况。所以每项除了查询 API，还能真的做一次（截图、读前台焦点元素）。
-
-## 它不做什么
-
-- 不解析 TOML 之外的东西，不实现签名/密封/协议
-- 不替你授权：macOS 的 TCC 不允许程序自我授权，任何号称能这么做的工具都值得怀疑
-- 不碰中继：所有网络往来都是 `exe run` 自己签的

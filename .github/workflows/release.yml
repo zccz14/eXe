@@ -72,8 +72,6 @@ jobs:
           cd clients/target/${{ matrix.target }}/release
           tar czf exe-${{ matrix.target }}.tar.gz exe
           shasum -a 256 exe-${{ matrix.target }}.tar.gz > exe-${{ matrix.target }}.tar.gz.sha256
-          # The updater takes this one: no archive to unpack, no path to guess,
-          # one checksum (in the signed manifest) to check.
           cp exe exe-${{ matrix.target }}.bin
       - name: Package (windows)
         if: matrix.archive == 'zip'
@@ -92,6 +90,98 @@ jobs:
             clients/target/${{ matrix.target }}/release/exe-${{ matrix.target }}.zip
             clients/target/${{ matrix.target }}/release/exe-${{ matrix.target }}.zip.sha256
             clients/target/${{ matrix.target }}/release/exe-${{ matrix.target }}.bin
+
+  desktop-app-macos:
+    needs: [desktop]
+    name: eXe.app ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x86_64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: exe-${{ matrix.target }}
+          path: prebuilt
+      - name: Build and package eXe.app
+        run: |
+          chmod +x prebuilt/exe-${{ matrix.target }}.bin
+          ARCH=${{ matrix.arch }} EXE_BIN="$PWD/prebuilt/exe-${{ matrix.target }}.bin" ./scripts/build-app.sh release
+          mkdir -p out
+          ditto -c -k --sequesterRsrc --keepParent dist/eXe.app "out/eXe-${{ matrix.target }}.zip"
+          cd out
+          shasum -a 256 "eXe-${{ matrix.target }}.zip" > "eXe-${{ matrix.target }}.zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exe-app-${{ matrix.target }}
+          path: |
+            out/eXe-${{ matrix.target }}.zip
+            out/eXe-${{ matrix.target }}.zip.sha256
+
+  desktop-app-windows:
+    needs: [desktop]
+    name: eXe.exe x86_64-pc-windows-msvc
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+      - uses: actions/download-artifact@v4
+        with:
+          name: exe-x86_64-pc-windows-msvc
+          path: prebuilt
+      - name: Build and package Windows app
+        shell: pwsh
+        run: |
+          ./scripts/build-windows-app.ps1 -ExeBin "$PWD\prebuilt\exe-x86_64-pc-windows-msvc.bin"
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Compress-Archive -Path dist\windows-x86_64\* -DestinationPath out\eXe-x86_64-pc-windows-msvc.zip
+          (Get-FileHash out\eXe-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLower() + "  eXe-x86_64-pc-windows-msvc.zip" | Out-File out\eXe-x86_64-pc-windows-msvc.zip.sha256 -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exe-app-x86_64-pc-windows-msvc
+          path: |
+            out/eXe-x86_64-pc-windows-msvc.zip
+            out/eXe-x86_64-pc-windows-msvc.zip.sha256
+
+  desktop-app-linux:
+    needs: [desktop]
+    name: eXe Linux x86_64-unknown-linux-gnu
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK4 and libadwaita headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libjson-glib-dev pkg-config
+      - uses: actions/download-artifact@v4
+        with:
+          name: exe-x86_64-unknown-linux-gnu
+          path: prebuilt
+      - name: Build and package Linux app
+        run: |
+          chmod +x prebuilt/exe-x86_64-unknown-linux-gnu.bin
+          EXE_BIN="$PWD/prebuilt/exe-x86_64-unknown-linux-gnu.bin" ./scripts/build-linux-app.sh
+          mkdir -p out
+          tar czf out/eXe-x86_64-unknown-linux-gnu.tar.gz -C dist/linux-x86_64 .
+          cd out
+          sha256sum eXe-x86_64-unknown-linux-gnu.tar.gz > eXe-x86_64-unknown-linux-gnu.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exe-app-x86_64-unknown-linux-gnu
+          path: |
+            out/eXe-x86_64-unknown-linux-gnu.tar.gz
+            out/eXe-x86_64-unknown-linux-gnu.tar.gz.sha256
 
   mobile:
     name: mobile libraries (${{ matrix.target }})
@@ -137,25 +227,19 @@ jobs:
 
   publish:
     name: publish release
-    needs: [desktop]
+    needs: [desktop, desktop-app-macos, desktop-app-windows, desktop-app-linux]
     runs-on: ubuntu-latest
     steps:
-      # Only the desktop archives belong in a user-facing release; the mobile
-      # libraries stay as CI artifacts for the app builds.
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: exe-*
           path: artifacts
           merge-multiple: true
-      # The installers ship with the release they install, so `curl .../install.sh`
-      # always matches the binary it is about to download.
       - name: Ship the installers
         run: cp scripts/install.sh scripts/install.ps1 artifacts/
-      # The relay reads this instead of the GitHub API (no credentials, no rate limit).
       - name: Write the release manifest
         env:
-          # This job has no checkout, so the version comes from the tag.
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           node - <<'JS'
@@ -172,9 +256,6 @@ jobs:
           writeFileSync("artifacts/manifest.json", JSON.stringify({ version, tag, files }, null, 2));
           console.log(`manifest: ${files.length} files for ${tag || "(no tag)"}`);
           JS
-      # A device upgrades only from a manifest signed by the release key it was
-      # built with. No signature, no upgrade — so an unsigned release is a failed
-      # release, not a quiet one.
       - name: Sign the manifest
         env:
           EXE_RELEASE_KEY: ${{ secrets.EXE_RELEASE_KEY }}

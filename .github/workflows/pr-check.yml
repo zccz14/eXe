@@ -72,8 +72,8 @@ jobs:
       - name: End-to-end through MCP (a harness calling a device)
         run: pnpm test:mcp
 
-  app:
-    name: macos app (swift)
+  app-macos:
+    name: macos desktop app (swiftui)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -83,12 +83,51 @@ jobs:
       - run: ./scripts/build-app.sh
       - name: Check the bundle identity is stable
         run: |
-          ident=$(codesign -dvv dist/exe.app 2>&1 | awk -F= '/^Identifier=/{print $2}')
+          ident=$(codesign -dvv dist/eXe.app 2>&1 | awk -F= '/^Identifier=/{print $2}')
           test "$ident" = "io.ntnl.exe" || { echo "bundle identity changed: $ident"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
-          name: exe-app
-          path: dist/exe.app
+          name: exe-app-macos
+          path: dist/eXe.app
+
+  app-windows:
+    name: windows desktop app (csharp wpf)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+      - shell: pwsh
+        run: ./scripts/build-windows-app.ps1
+      - name: Check output binary exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path dist/windows-x86_64/eXe.exe)) {
+            Write-Error "missing dist/windows-x86_64/eXe.exe"
+            exit 1
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exe-app-windows
+          path: dist/windows-x86_64
+
+  app-linux:
+    name: linux desktop app (gtk4 libadwaita)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK4 and libadwaita headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libjson-glib-dev pkg-config
+      - run: ./scripts/build-linux-app.sh
+      - name: Check output binary exists
+        run: test -x dist/linux-x86_64/exe-app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exe-app-linux
+          path: dist/linux-x86_64
 
   mobile:
     name: mobile libraries
@@ -116,7 +155,7 @@ jobs:
 
   pr-check:
     name: pr-check
-    needs: [worker, rust, integration]
+    needs: [worker, rust, integration, app-macos, app-windows, app-linux]
     runs-on: ubuntu-latest
     steps:
       - run: echo "all required checks passed"
