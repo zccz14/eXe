@@ -194,9 +194,7 @@ pub fn build_report(
             entry.last_seen = entry.last_seen.max(call.ts);
         }
     }
-    if duration_count > 0 {
-        totals.avg_duration_ms = duration_sum / duration_count;
-    }
+    totals.avg_duration_ms = duration_sum.checked_div(duration_count).unwrap_or(0);
 
     let mut by_tool: Vec<ToolStats> = tools
         .into_iter()
@@ -207,7 +205,7 @@ pub fn build_report(
                 ok,
                 failed,
                 cancelled,
-                avg_duration_ms: if total > 0 { dur_sum / total } else { 0 },
+                avg_duration_ms: dur_sum.checked_div(total).unwrap_or(0),
             },
         )
         .collect();
