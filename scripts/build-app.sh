@@ -1,26 +1,35 @@
 #!/bin/sh
-# Builds exe.app from clients/macos.
-#
-#   scripts/build-app.sh            # release build into dist/exe.app
-#   scripts/build-app.sh debug      # faster, for iterating
-#
-# The bundle identity is fixed on purpose: TCC remembers grants per code
-# identity, so the identifier must never change between builds. Signing is ad-hoc
-# here — a Developer ID signature is what makes those grants survive upgrades.
+# Builds eXe.app from clients/macos, optionally embedding the matching `exe`
+# device binary so the desktop app works out of the box with zero CLI setup.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PROFILE=${1:-release}
+ARCH=${ARCH:-$(uname -m)}
 VERSION=$(node -p "require('$ROOT/package.json').version")
-APP="$ROOT/dist/exe.app"
+APP="$ROOT/dist/eXe.app"
 
 cd "$ROOT/clients/macos"
-swift build -c "$PROFILE"
-BIN=$(swift build -c "$PROFILE" --show-bin-path)/ExeApp
+swift build -c "$PROFILE" --arch "$ARCH"
+BIN=$(swift build -c "$PROFILE" --arch "$ARCH" --show-bin-path)/ExeApp
 
-rm -rf "$APP"
+rm -rf "$APP" "$ROOT/dist/exe.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/exe-app"
+
+EXE_SOURCE="${EXE_BIN:-}"
+if [ -z "$EXE_SOURCE" ]; then
+  if [ -x "$ROOT/clients/target/release/exe" ]; then
+    EXE_SOURCE="$ROOT/clients/target/release/exe"
+  elif [ -x "$ROOT/clients/target/debug/exe" ]; then
+    EXE_SOURCE="$ROOT/clients/target/debug/exe"
+  fi
+fi
+if [ -n "$EXE_SOURCE" ] && [ -x "$EXE_SOURCE" ]; then
+  cp "$EXE_SOURCE" "$APP/Contents/MacOS/exe"
+  chmod 0755 "$APP/Contents/MacOS/exe"
+  echo "embedded exe binary from $EXE_SOURCE"
+fi
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -42,8 +51,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc, but with a stable identifier: the identifier is what a TCC grant is
-# filed under, and it must not depend on the build.
+if [ -x "$APP/Contents/MacOS/exe" ]; then
+  codesign --force --sign - --identifier io.ntnl.exe.core "$APP/Contents/MacOS/exe" >/dev/null
+fi
 codesign --force --sign - --identifier io.ntnl.exe "$APP" >/dev/null
 
-echo "built $APP ($VERSION)"
+echo "built $APP ($VERSION, arch=$ARCH)"

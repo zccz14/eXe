@@ -51,15 +51,23 @@ flowchart LR
 | `clients/crates/exe-cli` | 桌面 binary：既当设备，也当调用方（`exe mcp`） | Rust |
 | `clients/android/` | Android app（JNI 复用 exe-core） | Rust + Kotlin |
 | `clients/ios/` | iOS app（staticlib 复用 exe-core） | Rust + SwiftUI |
-| `clients/macos/` | macOS 桌面客户端：**托管设备进程**，配置与权限都在这里 | SwiftUI |
+| `clients/macos/` | macOS 原生桌面客户端（默认）：托盘弹窗、控制面板、授权与权限 | Swift + SwiftUI |
+| `clients/windows/` | Windows 原生桌面客户端（默认）：托盘弹窗、控制面板、授权与权限 | C# + WPF (.NET 9 Fluent) |
+| `clients/linux/` | Linux 原生桌面客户端（默认）：D-Bus 托盘弹窗、控制面板、授权与权限 | C + GTK4 + libadwaita |
 
 ## 把这台机器当作设备
+
+个人电脑（macOS / Windows / Linux 桌面）默认使用**原生桌面客户端**（在 `https://exe.ntnl.io` 或 GitHub Releases 下载）：
+启动后常驻系统托盘，点击托盘弹出快捷状态面板，控制面板统一提供**授权管理与记录、调用统计、系统权限检测与授权唤起**以及 MCP 配置（见 [`docs/APP.md`](docs/APP.md)）。
+
+无头服务器或容器使用 CLI：
 
 ```sh
 curl -fsSL https://exe.ntnl.io/install.sh | sh   # Windows: irm https://exe.ntnl.io/install.ps1 | iex
 exe                       # 建钥匙 → 装后台服务 → 启动 → 回报中继是否看得见
 exe --trust <调用方地址>   # 同一件事，外加允许一个调用方
 exe status                # 地址、调用方名单、服务状态、中继视角、日志路径
+exe stats                 # 本地调用统计与授权变更记录（支持 --json）
 exe logs -f               # 服务没有终端，失败只能在这里看见
 ```
 
@@ -130,8 +138,7 @@ dsh plugin --profile web add dsh-plugin-exe
 ## 发布
 
 客户端二进制在 GitHub Releases 上，控制台的「下载客户端」指向最新一版；安装脚本随发布一起
-发（`/download/install.sh`，再由 `/install.sh` 转发）。macOS 上还有一个桌面客户端，它把设备进程托管进 `.app`（授权才能跨版本存活）：
-`scripts/build-app.sh && open dist/exe.app`，见 [`docs/APP.md`](docs/APP.md)。
+发（`/download/install.sh`，再由 `/install.sh` 转发）。macOS / Windows / Linux 均随每次 Release 发布开箱即用的原生桌面客户端（内置 `exe` 内核），详见 [`docs/APP.md`](docs/APP.md)。
 
 设备会自己往前走：每小时验一次签名过的 `manifest.json`，比自己的新就装，装完交给
 supervisor 重启，活过 90 秒才算数——站不住就把上一版换回来并把那个版本拉黑。

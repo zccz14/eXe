@@ -1,10 +1,17 @@
 import { useQuery } from "@tanstack/react-query";
-import { DownloadIcon } from "lucide-react";
+import { DownloadIcon, MonitorIcon, TerminalIcon } from "lucide-react";
 import { apiUrl, publicApi, type LatestRelease } from "../api";
 import { useCopy } from "../i18n";
 import { Card } from "../ui";
 
-const TARGETS = [
+const DESKTOP_APPS = [
+  { target: "aarch64-apple-darwin", label: "macOS Apple Silicon", stack: "SwiftUI · .app", ext: "zip" },
+  { target: "x86_64-apple-darwin", label: "macOS Intel", stack: "SwiftUI · .app", ext: "zip" },
+  { target: "x86_64-pc-windows-msvc", label: "Windows x86_64", stack: "C# WPF · Fluent", ext: "zip" },
+  { target: "x86_64-unknown-linux-gnu", label: "Linux x86_64", stack: "GTK4 · libadwaita", ext: "tar.gz" },
+] as const;
+
+const CLI_TARGETS = [
   { target: "aarch64-apple-darwin", label: "macOS Apple Silicon", ext: "tar.gz" },
   { target: "x86_64-apple-darwin", label: "macOS Intel", ext: "tar.gz" },
   { target: "x86_64-unknown-linux-gnu", label: "Linux x86_64", ext: "tar.gz" },
@@ -28,11 +35,12 @@ export function DownloadCard() {
   });
   const data = releases.data;
   const assets = data?.assets ?? [];
-  const file = (target: string, ext: string) => assets.find((asset) => asset.name === `exe-${target}.${ext}`);
-  const available = TARGETS.filter((item) => file(item.target, item.ext));
+  const assetByName = (name: string) => assets.find((asset) => asset.name === name);
+  const availableApps = DESKTOP_APPS.filter((item) => assetByName(`eXe-${item.target}.${item.ext}`));
+  const availableCli = CLI_TARGETS.filter((item) => assetByName(`exe-${item.target}.${item.ext}`));
 
   return (
-    <Card className="space-y-3">
+    <Card className="space-y-4">
       <div className="flex items-center gap-2 text-sm font-medium">
         <DownloadIcon className="size-4" />
         {t("download_title")}
@@ -40,35 +48,73 @@ export function DownloadCard() {
       </div>
       <p className="text-sm text-muted-foreground">{t("download_body")}</p>
 
-      {available.length > 0 ? (
-        <div className="flex flex-wrap gap-2">
-          {available.map(({ target, label, ext }) => {
-            const archive = file(target, ext)!;
-            const checksum = assets.find((asset) => asset.name === `${archive.name}.sha256`);
-            return (
-              <div key={target} className="flex min-w-[11rem] flex-col gap-1 rounded-lg border border-border px-3 py-2">
-                <a className="text-sm font-medium hover:underline" href={apiUrl(archive.url)}>
-                  {label}
-                </a>
-                <span className="text-xs text-muted-foreground">{size(archive.size)}</span>
-                {checksum && (
-                  <a className="text-xs text-muted-foreground underline underline-offset-2" href={apiUrl(checksum.url)}>
-                    SHA-256
+      {availableApps.length > 0 && (
+        <div className="space-y-2">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+            <MonitorIcon className="size-3.5" />
+            {t("download_desktop_heading")}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {availableApps.map(({ target, label, stack, ext }) => {
+              const archive = assetByName(`eXe-${target}.${ext}`)!;
+              const checksum = assetByName(`${archive.name}.sha256`);
+              return (
+                <div key={target} className="flex min-w-[12.5rem] flex-col gap-1 rounded-lg border border-foreground/20 bg-muted/30 px-3 py-2.5">
+                  <a className="text-sm font-medium hover:underline" href={apiUrl(archive.url)}>
+                    {label}
                   </a>
-                )}
-              </div>
-            );
-          })}
+                  <span className="text-xs text-muted-foreground">
+                    {stack} · {size(archive.size)}
+                  </span>
+                  {checksum && (
+                    <a className="text-xs text-muted-foreground underline underline-offset-2" href={apiUrl(checksum.url)}>
+                      SHA-256
+                    </a>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {availableCli.length > 0 ? (
+        <div className="space-y-2">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+            <TerminalIcon className="size-3.5" />
+            {t("download_cli_heading")}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {availableCli.map(({ target, label, ext }) => {
+              const archive = assetByName(`exe-${target}.${ext}`)!;
+              const checksum = assetByName(`${archive.name}.sha256`);
+              return (
+                <div key={target} className="flex min-w-[11rem] flex-col gap-1 rounded-lg border border-border px-3 py-2">
+                  <a className="text-sm font-medium hover:underline" href={apiUrl(archive.url)}>
+                    {label}
+                  </a>
+                  <span className="text-xs text-muted-foreground">{size(archive.size)}</span>
+                  {checksum && (
+                    <a className="text-xs text-muted-foreground underline underline-offset-2" href={apiUrl(checksum.url)}>
+                      SHA-256
+                    </a>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       ) : (
-        <div className="space-y-1 text-sm">
-          <p className="text-muted-foreground">
-            {releases.isLoading ? "…" : data?.configured ? t("download_empty") : t("download_hint")}
-          </p>
-          <a className="underline underline-offset-4" href={data?.release_url ?? "https://github.com/zccz14/eXe/releases/latest"}>
-            {t("download_fallback")}
-          </a>
-        </div>
+        availableApps.length === 0 && (
+          <div className="space-y-1 text-sm">
+            <p className="text-muted-foreground">
+              {releases.isLoading ? "…" : data?.configured ? t("download_empty") : t("download_hint")}
+            </p>
+            <a className="underline underline-offset-4" href={data?.release_url ?? "https://github.com/zccz14/eXe/releases/latest"}>
+              {t("download_fallback")}
+            </a>
+          </div>
+        )
       )}
     </Card>
   );

@@ -532,6 +532,16 @@ impl Client {
                     .unwrap_or_default();
                 if let Err(error) = call.verify(&trust, &self.identity.address(), unix_now()) {
                     warn!(call = call.call_id.as_str(), %error, "rejected a call that failed verification");
+                    crate::audit::record_call(&crate::audit::CallEvent {
+                        ts: unix_now(),
+                        call_id: call.call_id.clone(),
+                        caller: call.caller.clone(),
+                        tool: String::new(),
+                        outcome: crate::audit::CallOutcome::Rejected,
+                        duration_ms: 0,
+                        code: Some("verification_failed".into()),
+                        detail: Some(error.to_string()),
+                    });
                     return;
                 }
                 let mut cancels = self.cancels.lock().await;
@@ -747,12 +757,46 @@ impl Client {
             tool = sealed.name.as_str(),
             "executing"
         );
+        let started = Instant::now();
         let full =
             crate::exec::execute(&sealed.name, &sealed.args, call.expires_at, &mut cancel).await;
-        let ok = serde_json::from_str::<serde_json::Value>(&full)
-            .ok()
+        let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let parsed = serde_json::from_str::<serde_json::Value>(&full).ok();
+        let ok = parsed
+            .as_ref()
             .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool))
             .unwrap_or(false);
+        let code = parsed.as_ref().and_then(|value| {
+            value
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    value
+                        .get("output")
+                        .and_then(|output| output.get("exit_code"))
+                        .and_then(serde_json::Value::as_i64)
+                        .filter(|exit| *exit != 0)
+                        .map(|exit| format!("exit_{exit}"))
+                })
+        });
+        let outcome = if ok {
+            crate::audit::CallOutcome::Ok
+        } else if code.as_deref() == Some("cancelled") {
+            crate::audit::CallOutcome::Cancelled
+        } else {
+            crate::audit::CallOutcome::Failed
+        };
+        crate::audit::record_call(&crate::audit::CallEvent {
+            ts: unix_now(),
+            call_id: call.call_id.clone(),
+            caller: call.caller.clone(),
+            tool: sealed.name.clone(),
+            outcome,
+            duration_ms,
+            code,
+            detail: None,
+        });
         // One timestamp for the whole answer so attachment and envelope AAD agree.
         let issued_at = unix_now();
         let plaintext = if full.len() > INLINE_RESULT_BYTES {

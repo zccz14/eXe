@@ -1,0 +1,262 @@
+<Window x:Class="ExeApp.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="eXe 控制面板"
+        Width="940"
+        Height="640"
+        MinWidth="820"
+        MinHeight="540"
+        Closing="OnClosing">
+  <DockPanel>
+    <Border DockPanel.Dock="Top" Padding="14,10" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
+      <DockPanel>
+        <Button Content="刷新" DockPanel.Dock="Right" Padding="12,4" Click="OnRefreshAll"/>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+          <TextBlock Text="eXe" FontSize="16" FontWeight="SemiBold" Margin="0,0,10,0"/>
+          <TextBlock x:Name="TopStatusText" VerticalAlignment="Center" Opacity="0.75" Text="设备运行中"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+
+    <TabControl x:Name="NavTabs" TabStripPlacement="Left" Margin="8">
+      <TabItem Header="  设备  " Padding="12,10">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="14">
+          <StackPanel>
+            <GroupBox Header="本机设备（桌面客户端托管）" Padding="12" Margin="0,0,0,12">
+              <StackPanel>
+                <DockPanel Margin="0,0,0,6">
+                  <TextBlock Text="地址" Width="76" Opacity="0.7" VerticalAlignment="Center"/>
+                  <Button x:Name="CopyAddrBtn" Content="复制" DockPanel.Dock="Right" Padding="10,3" Click="OnCopyDeviceAddress"/>
+                  <TextBox x:Name="DeviceAddrBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" FontFamily="Consolas" VerticalAlignment="Center"/>
+                </DockPanel>
+                <DockPanel Margin="0,0,0,6">
+                  <TextBlock Text="中继" Width="76" Opacity="0.7" VerticalAlignment="Center"/>
+                  <TextBlock x:Name="EndpointsText" FontFamily="Consolas" VerticalAlignment="Center"/>
+                </DockPanel>
+                <DockPanel Margin="0,0,0,6">
+                  <TextBlock Text="内核" Width="76" Opacity="0.7" VerticalAlignment="Center"/>
+                  <TextBlock x:Name="BinaryText" FontFamily="Consolas" VerticalAlignment="Center"/>
+                </DockPanel>
+                <DockPanel Margin="0,0,0,10">
+                  <TextBlock Text="状态" Width="76" Opacity="0.7" VerticalAlignment="Center"/>
+                  <TextBlock x:Name="DeviceStatusText" VerticalAlignment="Center"/>
+                </DockPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                  <Button x:Name="RestartDeviceBtn" Content="重启设备" Padding="12,5" Margin="0,0,8,0" Click="OnRestartDevice"/>
+                  <Button x:Name="StopDeviceBtn" Content="停止" Padding="12,5" Margin="0,0,8,0" Click="OnStopDevice"/>
+                  <Button x:Name="HandoverBtn" Content="移除/接手计划任务" Padding="12,5" Click="OnHandover"/>
+                </StackPanel>
+                <CheckBox x:Name="StartupCheck" Content="登录 Windows 时自动启动到系统托盘" Click="OnToggleStartup" Margin="0,4,0,4"/>
+                <TextBlock x:Name="DeviceMessageText" FontSize="12" Opacity="0.75" Margin="0,4,0,0"/>
+              </StackPanel>
+            </GroupBox>
+
+            <GroupBox Header="设备实时日志" Padding="10">
+              <TextBox x:Name="LogBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                       VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                       FontFamily="Consolas" FontSize="11.5" Height="240"/>
+            </GroupBox>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <TabItem Header="  授权与记录  " Padding="12,10">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="14">
+          <StackPanel>
+            <GroupBox Header="授权管理（trust 列表，2 秒内热生效）" Padding="12" Margin="0,0,0,12">
+              <StackPanel>
+                <ListView x:Name="TrustList" MinHeight="120" Margin="0,0,0,10">
+                  <ListView.ItemTemplate>
+                    <DataTemplate>
+                      <DockPanel Margin="2,4">
+                        <Button Content="撤销" DockPanel.Dock="Right" Padding="10,3" Tag="{Binding Address}" Click="OnRevokeCaller"/>
+                        <StackPanel>
+                          <TextBlock Text="{Binding Address}" FontFamily="Consolas"/>
+                          <TextBlock Text="{Binding StatsText}" FontSize="11" Opacity="0.65"/>
+                        </StackPanel>
+                      </DockPanel>
+                    </DataTemplate>
+                  </ListView.ItemTemplate>
+                </ListView>
+                <DockPanel>
+                  <Button Content="允许" DockPanel.Dock="Right" Padding="14,5" Margin="8,0,0,0" Click="OnAllowCaller"/>
+                  <TextBox x:Name="NewCallerBox" FontFamily="Consolas" Padding="6,4" ToolTip="输入调用方 Base58 地址"/>
+                </DockPanel>
+                <TextBlock x:Name="AuthMessageText" FontSize="12" Opacity="0.75" Margin="0,6,0,0"/>
+              </StackPanel>
+            </GroupBox>
+
+            <GroupBox Header="授权变更记录" Padding="12">
+              <ListView x:Name="AuthEventsList" Height="220">
+                <ListView.View>
+                  <GridView>
+                    <GridViewColumn Header="时间" Width="120" DisplayMemberBinding="{Binding TimeText}"/>
+                    <GridViewColumn Header="动作" Width="64" DisplayMemberBinding="{Binding ActionLabel}"/>
+                    <GridViewColumn Header="来源" Width="64" DisplayMemberBinding="{Binding Source}"/>
+                    <GridViewColumn Header="调用方地址" Width="400" DisplayMemberBinding="{Binding Address}"/>
+                  </GridView>
+                </ListView.View>
+              </ListView>
+            </GroupBox>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <TabItem Header="  调用统计  " Padding="12,10">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="14">
+          <StackPanel>
+            <UniformGrid Columns="3" Margin="0,0,0,12">
+              <GroupBox Header="累计调用" Padding="10" Margin="0,0,6,6">
+                <StackPanel>
+                  <TextBlock x:Name="StatTotal" Text="0" FontSize="22" FontWeight="SemiBold"/>
+                  <TextBlock x:Name="StatWeek" Text="近 7 天 0" FontSize="11" Opacity="0.65"/>
+                </StackPanel>
+              </GroupBox>
+              <GroupBox Header="成功执行" Padding="10" Margin="3,0,3,6">
+                <StackPanel>
+                  <TextBlock x:Name="StatOk" Text="0" FontSize="22" FontWeight="SemiBold"/>
+                  <TextBlock x:Name="StatDay" Text="近 24 小时 0" FontSize="11" Opacity="0.65"/>
+                </StackPanel>
+              </GroupBox>
+              <GroupBox Header="失败 / 取消" Padding="10" Margin="6,0,0,6">
+                <StackPanel>
+                  <TextBlock x:Name="StatFailed" Text="0" FontSize="22" FontWeight="SemiBold"/>
+                  <TextBlock x:Name="StatCancelled" Text="取消 0" FontSize="11" Opacity="0.65"/>
+                </StackPanel>
+              </GroupBox>
+              <GroupBox Header="验签拒绝" Padding="10" Margin="0,0,6,0">
+                <TextBlock x:Name="StatRejected" Text="0" FontSize="22" FontWeight="SemiBold"/>
+              </GroupBox>
+              <GroupBox Header="平均耗时" Padding="10" Margin="3,0,3,0">
+                <TextBlock x:Name="StatAvgMs" Text="0 ms" FontSize="22" FontWeight="SemiBold"/>
+              </GroupBox>
+              <GroupBox Header="活跃调用方" Padding="10" Margin="6,0,0,0">
+                <TextBlock x:Name="StatCallers" Text="0" FontSize="22" FontWeight="SemiBold"/>
+              </GroupBox>
+            </UniformGrid>
+
+            <UniformGrid Columns="2" Margin="0,0,0,12">
+              <GroupBox Header="按工具统计" Padding="8" Margin="0,0,6,0">
+                <ListView x:Name="ByToolList" Height="130">
+                  <ListView.View>
+                    <GridView>
+                      <GridViewColumn Header="工具" Width="110" DisplayMemberBinding="{Binding Tool}"/>
+                      <GridViewColumn Header="统计" Width="210" DisplayMemberBinding="{Binding Summary}"/>
+                    </GridView>
+                  </ListView.View>
+                </ListView>
+              </GroupBox>
+              <GroupBox Header="按调用方统计" Padding="8" Margin="6,0,0,0">
+                <ListView x:Name="ByCallerList" Height="130">
+                  <ListView.View>
+                    <GridView>
+                      <GridViewColumn Header="调用方" Width="120" DisplayMemberBinding="{Binding ShortCaller}"/>
+                      <GridViewColumn Header="统计" Width="200" DisplayMemberBinding="{Binding Summary}"/>
+                    </GridView>
+                  </ListView.View>
+                </ListView>
+              </GroupBox>
+            </UniformGrid>
+
+            <GroupBox Header="最近调用记录" Padding="8">
+              <ListView x:Name="RecentCallsList" Height="200">
+                <ListView.View>
+                  <GridView>
+                    <GridViewColumn Header="时间" Width="110" DisplayMemberBinding="{Binding TimeText}"/>
+                    <GridViewColumn Header="结果" Width="56" DisplayMemberBinding="{Binding OutcomeLabel}"/>
+                    <GridViewColumn Header="工具" Width="90" DisplayMemberBinding="{Binding ToolDisplay}"/>
+                    <GridViewColumn Header="调用方" Width="115" DisplayMemberBinding="{Binding ShortCaller}"/>
+                    <GridViewColumn Header="耗时(ms)" Width="72" DisplayMemberBinding="{Binding DurationMs}"/>
+                    <GridViewColumn Header="备注" Width="190" DisplayMemberBinding="{Binding Note}"/>
+                  </GridView>
+                </ListView.View>
+              </ListView>
+            </GroupBox>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <TabItem Header="  系统权限  " Padding="12,10">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="14">
+          <StackPanel>
+            <GroupBox Header="Windows 系统权限检测与授权唤起" Padding="12" Margin="0,0,0,12">
+              <StackPanel>
+                <ListView x:Name="PermissionsList" Margin="0,0,0,10">
+                  <ListView.ItemTemplate>
+                    <DataTemplate>
+                      <DockPanel Margin="2,6">
+                        <Button Content="{Binding ActionLabel}" DockPanel.Dock="Right" Padding="10,4"
+                                Tag="{Binding Id}" Click="OnPermissionAction"/>
+                        <StackPanel>
+                          <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="{Binding Badge}" FontWeight="SemiBold" Margin="0,0,8,0"/>
+                            <TextBlock Text="{Binding Title}" FontWeight="SemiBold"/>
+                          </StackPanel>
+                          <TextBlock Text="{Binding Detail}" FontSize="11.5" Opacity="0.7"/>
+                          <TextBlock Text="{Binding StatusText}" FontSize="11.5" Opacity="0.85"/>
+                        </StackPanel>
+                      </DockPanel>
+                    </DataTemplate>
+                  </ListView.ItemTemplate>
+                </ListView>
+                <Button Content="重新检测全部权限" HorizontalAlignment="Left" Padding="12,5" Click="OnRefreshPermissions"/>
+              </StackPanel>
+            </GroupBox>
+
+            <GroupBox Header="浏览器与桌面辅助 CLI" Padding="12">
+              <StackPanel>
+                <TextBlock x:Name="BrowserCliText" FontFamily="Consolas" Margin="0,0,0,4"/>
+                <TextBlock x:Name="DesktopCliText" FontFamily="Consolas"/>
+              </StackPanel>
+            </GroupBox>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <TabItem Header="  MCP  " Padding="12,10">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="14">
+          <StackPanel>
+            <GroupBox Header="本机调用方（MCP）" Padding="12" Margin="0,0,0,12">
+              <StackPanel>
+                <DockPanel Margin="0,0,0,8">
+                  <TextBlock Text="调用方地址" Width="88" Opacity="0.7" VerticalAlignment="Center"/>
+                  <Button Content="复制" DockPanel.Dock="Right" Padding="10,3" Click="OnCopyCallerAddress"/>
+                  <TextBox x:Name="CallerAddrBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" FontFamily="Consolas" VerticalAlignment="Center"/>
+                </DockPanel>
+                <Button x:Name="InitCallerBtn" Content="初始化调用方钥匙" HorizontalAlignment="Left" Padding="12,5" Click="OnInitCaller"/>
+              </StackPanel>
+            </GroupBox>
+
+            <GroupBox Header="设备表" Padding="12" Margin="0,0,0,12">
+              <StackPanel>
+                <ListView x:Name="McpDevicesList" Height="130" Margin="0,0,0,8">
+                  <ListView.ItemTemplate>
+                    <DataTemplate>
+                      <DockPanel Margin="2,3">
+                        <Button Content="删除" DockPanel.Dock="Right" Padding="8,2" Tag="{Binding Label}" Click="OnRemoveMcpDevice"/>
+                        <TextBlock Text="{Binding Label}" Width="120" FontWeight="SemiBold"/>
+                        <TextBlock Text="{Binding Address}" FontFamily="Consolas"/>
+                      </DockPanel>
+                    </DataTemplate>
+                  </ListView.ItemTemplate>
+                </ListView>
+                <DockPanel>
+                  <Button Content="添加" DockPanel.Dock="Right" Padding="12,4" Margin="8,0,0,0" Click="OnAddMcpDevice"/>
+                  <TextBox x:Name="McpLabelBox" Width="120" Margin="0,0,8,0" Padding="6,4" ToolTip="设备别名"/>
+                  <TextBox x:Name="McpAddrBox" FontFamily="Consolas" Padding="6,4" ToolTip="设备 Base58 地址"/>
+                </DockPanel>
+              </StackPanel>
+            </GroupBox>
+
+            <GroupBox Header="Harness 配置片段" Padding="12">
+              <StackPanel>
+                <TextBox x:Name="McpSnippetBox" IsReadOnly="True" AcceptsReturn="True" FontFamily="Consolas" FontSize="11.5" Height="130" Margin="0,0,0,8"/>
+                <Button Content="复制配置" HorizontalAlignment="Left" Padding="12,4" Click="OnCopySnippet"/>
+              </StackPanel>
+            </GroupBox>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+    </TabControl>
+  </DockPanel>
+</Window>
