@@ -1,35 +1,31 @@
 import Combine
 import Foundation
 
-/// Hosts the device. On macOS the app is the supervisor instead of launchd, and
-/// that is the whole point: TCC grants belong to a code identity, and a bundled,
-/// stably-signed app can hold them across upgrades while an ad-hoc CLI cannot.
-/// It also means the permission window tells the truth — what it reports is what
-/// the process running the commands actually has.
-/// Not actor-isolated on purpose: the pipe and termination handlers run on other
-/// threads, and every published change is funnelled through the main queue here
-/// rather than by sprinkling `Task { @MainActor in … }` over the callbacks.
 final class DeviceSupervisor: ObservableObject {
     static let shared = DeviceSupervisor()
 
     @Published private(set) var isRunning = false
     @Published private(set) var lines: [String] = []
     @Published private(set) var lastExit: String?
-    /// The address is held by something else (normally the launchd service). No
-    /// amount of retrying fixes that — the user has to hand it over.
     @Published private(set) var needsHandover = false
+
+    var onActivity: (() -> Void)?
 
     private var process: Process?
     private var stopping = false
     private var restarts = 0
 
-    var statusLine: String { isRunning ? "设备运行中" : "设备未运行" }
+    var statusLine: String {
+        if needsHandover { return "地址被系统服务占用" }
+        return isRunning ? "设备运行中" : "设备未运行"
+    }
+
     var binaryPath: String { Paths.binary?.path ?? "未找到 exe" }
 
     func start() {
         guard process == nil else { return }
         guard let binary = Paths.binary else {
-            append("找不到 exe：装一次 `curl -fsSL https://exe.ntnl.io/install.sh | sh`")
+            append("找不到 exe：请使用完整打包的 eXe.app，或运行安装脚本")
             return
         }
         stopping = false
@@ -38,6 +34,7 @@ final class DeviceSupervisor: ObservableObject {
         child.arguments = ["run"]
         var environment = ProcessInfo.processInfo.environment
         environment["RUST_LOG"] = environment["RUST_LOG"] ?? "info"
+        environment["EXE_HOSTED_BY_APP"] = "1"
         child.environment = environment
         let pipe = Pipe()
         child.standardOutput = pipe
@@ -77,7 +74,6 @@ final class DeviceSupervisor: ObservableObject {
             return
         }
         stop()
-        // Let the child release the address lock before claiming it again.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             self?.start()
         }
@@ -90,7 +86,6 @@ final class DeviceSupervisor: ObservableObject {
             lastExit = "退出码 \(code)"
             append("exited with \(code)")
             guard !stopping, !needsHandover else { return }
-            // A crash loop should not hammer the relay: back off, then come back.
             restarts += 1
             let delay = min(Double(restarts) * 2, 20)
             append("unexpected exit; restarting in \(Int(delay))s")
@@ -106,6 +101,9 @@ final class DeviceSupervisor: ObservableObject {
             let stamp = ISO8601DateFormatter().string(from: Date())
             lines.append(contentsOf: text.split(separator: "\n").map { "\(stamp) \($0)" })
             if text.contains("already owns this address") { needsHandover = true }
+            if text.contains("result delivered") || text.contains("rejected a call") || text.contains("trust reloaded") {
+                onActivity?()
+            }
             if lines.count > 500 { lines.removeFirst(lines.count - 500) }
             AppLog.write(text)
         }

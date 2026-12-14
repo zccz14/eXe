@@ -20,10 +20,17 @@ enum Paths {
         return base.appendingPathComponent("app.log")
     }
 
-    /// Where the device binary lives. The app hosts it, so it has to find it.
+    /// Where the device binary lives. A distributed eXe.app bundles `exe` right
+    /// inside `Contents/MacOS/exe` so the desktop client works out of the box;
+    /// development builds fall back to `EXE_BINARY` or standard install dirs.
     static var binary: URL? {
         if let override = ProcessInfo.processInfo.environment["EXE_BINARY"], !override.isEmpty {
             return URL(fileURLWithPath: override)
+        }
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/MacOS/exe")
+        if FileManager.default.isExecutableFile(atPath: bundled.path) {
+            return bundled
         }
         let candidates = [
             "/opt/homebrew/bin/exe",
@@ -34,14 +41,30 @@ enum Paths {
             .map { URL(fileURLWithPath: $0) }
     }
 
+    static func companionBinary(_ name: String) -> String? {
+        var dirs = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            NSHomeDirectory() + "/.local/bin",
+            NSHomeDirectory() + "/.cargo/bin",
+        ]
+        if let envPath = ProcessInfo.processInfo.environment["PATH"] {
+            dirs.append(contentsOf: envPath.split(separator: ":").map(String.init))
+        }
+        for dir in dirs {
+            let candidate = (dir as NSString).appendingPathComponent(name)
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
     static func read(_ url: URL) -> String? {
         try? String(contentsOf: url, encoding: .utf8)
     }
 }
 
-/// The app log is where a host explains itself: the window may never be opened,
-/// but `~/Library/Logs/eXe/app.log` is always there to answer "why is the device
-/// not up?".
 enum AppLog {
     static func write(_ text: String) {
         let stamp = ISO8601DateFormatter().string(from: Date())
@@ -57,9 +80,6 @@ enum AppLog {
     }
 }
 
-/// base58(pub32) is the address. Deriving it here means the window can show a
-/// caller's address without asking the CLI, and the two agree or something is
-/// wrong.
 enum Base58 {
     static let alphabet = Array("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
 
@@ -106,5 +126,9 @@ enum Base58 {
     static func isAddress(_ text: String) -> Bool {
         guard let raw = decode(text), raw.count == 32 else { return false }
         return encode(raw) == text
+    }
+
+    static func short(_ address: String) -> String {
+        address.count > 12 ? "\(address.prefix(6))…\(address.suffix(4))" : address
     }
 }
