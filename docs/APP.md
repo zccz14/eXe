@@ -26,7 +26,7 @@
 scripts/build-app.sh
 open dist/eXe.app
 
-# Windows (PowerShell) → dist/windows-x86_64/eXe.exe
+# Windows (PowerShell) → dist/windows-x86_64/eXe.exe（内置 bin/exe.exe）
 ./scripts/build-windows-app.ps1
 
 # Linux (需要 libgtk-4-dev libadwaita-1-dev libjson-glib-dev) → dist/linux-x86_64/exe-app

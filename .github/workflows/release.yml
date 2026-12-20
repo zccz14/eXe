@@ -146,6 +146,16 @@ jobs:
           ./scripts/build-windows-app.ps1 -ExeBin "$PWD\prebuilt\exe-x86_64-pc-windows-msvc.bin"
           New-Item -ItemType Directory -Force -Path out | Out-Null
           Compress-Archive -Path dist\windows-x86_64\* -DestinationPath out\exe-app-x86_64-pc-windows-msvc.zip
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path out\exe-app-x86_64-pc-windows-msvc.zip).Path)
+          try {
+            $entries = $zip.Entries | ForEach-Object { $_.FullName -replace "\\", "/" }
+            if ($entries -notcontains "eXe.exe" -or $entries -notcontains "bin/exe.exe") {
+              throw "Windows desktop zip must contain both eXe.exe and bin/exe.exe; got: $($entries -join ", ")"
+            }
+          } finally {
+            $zip.Dispose()
+          }
           (Get-FileHash out\exe-app-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLower() + "  exe-app-x86_64-pc-windows-msvc.zip" | Out-File out\exe-app-x86_64-pc-windows-msvc.zip.sha256 -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
