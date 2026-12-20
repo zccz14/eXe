@@ -36,17 +36,19 @@ internal static class Paths
         get
         {
             var env = Environment.GetEnvironmentVariable("EXE_BINARY");
-            if (!string.IsNullOrWhiteSpace(env) && File.Exists(env)) return env;
+            if (!string.IsNullOrWhiteSpace(env) && File.Exists(env) && !IsSelfExecutable(env)) return env;
 
-            var bundled = Path.Combine(AppContext.BaseDirectory, "exe.exe");
-            if (File.Exists(bundled)) return bundled;
+            // Keep the bundled CLI core in a `bin` subdirectory so `exe.exe`
+            // never collides with the GUI `eXe.exe` on case-insensitive NTFS.
+            var bundled = Path.Combine(AppContext.BaseDirectory, "bin", "exe.exe");
+            if (File.Exists(bundled) && !IsSelfExecutable(bundled)) return bundled;
 
             var localInstall = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "exe", "exe.exe");
-            if (File.Exists(localInstall)) return localInstall;
+            if (File.Exists(localInstall) && !IsSelfExecutable(localInstall)) return localInstall;
 
-            return FindOnPath("exe.exe");
+            return FindOnPath("exe.exe", excludeSelf: true);
         }
     }
 
@@ -60,7 +62,24 @@ internal static class Paths
         return null;
     }
 
-    private static string? FindOnPath(string fileName)
+    private static bool IsSelfExecutable(string candidate)
+    {
+        var self = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(self)) return false;
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(candidate),
+                Path.GetFullPath(self),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string? FindOnPath(string fileName, bool excludeSelf = false)
     {
         var pathVar = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
         foreach (var dir in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
@@ -68,7 +87,10 @@ internal static class Paths
             try
             {
                 var candidate = Path.Combine(dir.Trim(), fileName);
-                if (File.Exists(candidate)) return candidate;
+                if (File.Exists(candidate) && (!excludeSelf || !IsSelfExecutable(candidate)))
+                {
+                    return candidate;
+                }
             }
             catch
             {
