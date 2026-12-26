@@ -8,6 +8,18 @@ PROFILE=${1:-release}
 ARCH=${ARCH:-$(uname -m)}
 VERSION=$(node -p "require('$ROOT/package.json').version")
 APP="$ROOT/dist/eXe.app"
+SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+SIGN_KEYCHAIN="${CODESIGN_KEYCHAIN:-}"
+
+sign_target() {
+  target=$1
+  ident=$2
+  if [ -n "$SIGN_KEYCHAIN" ]; then
+    codesign --force --sign "$SIGN_IDENTITY" --keychain "$SIGN_KEYCHAIN" --identifier "$ident" "$target" >/dev/null
+  else
+    codesign --force --sign "$SIGN_IDENTITY" --identifier "$ident" "$target" >/dev/null
+  fi
+}
 
 cd "$ROOT/clients/macos"
 swift build -c "$PROFILE" --arch "$ARCH"
@@ -52,8 +64,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 if [ -x "$APP/Contents/MacOS/exe" ]; then
-  codesign --force --sign - --identifier io.ntnl.exe.core "$APP/Contents/MacOS/exe" >/dev/null
+  sign_target "$APP/Contents/MacOS/exe" io.ntnl.exe.core
 fi
-codesign --force --sign - --identifier io.ntnl.exe "$APP" >/dev/null
+sign_target "$APP" io.ntnl.exe
+codesign --verify --deep --strict "$APP"
 
-echo "built $APP ($VERSION, arch=$ARCH)"
+echo "built $APP ($VERSION, arch=$ARCH, sign=$SIGN_IDENTITY)"
