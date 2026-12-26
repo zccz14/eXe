@@ -32,26 +32,27 @@ final class AppNavigation: ObservableObject {
     @Published var selection: PanelSection = .device
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    let supervisor = DeviceSupervisor.shared
+    let store = ConfigStore()
+    let stats = StatsStore()
+    let permissions = PermissionsModel()
+    let login = LoginItem()
+    let navigation = AppNavigation()
+    private var bootstrapped = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        bootstrapIfNeeded()
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
-        DeviceSupervisor.shared.stop()
+        supervisor.stop()
     }
-}
 
-@main
-struct ExeApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var supervisor = DeviceSupervisor.shared
-    @StateObject private var store = ConfigStore()
-    @StateObject private var stats = StatsStore()
-    @StateObject private var permissions = PermissionsModel()
-    @StateObject private var login = LoginItem()
-    @StateObject private var navigation = AppNavigation()
-    @State private var bootstrapped = false
-
-    private func bootstrapIfNeeded() {
+    func bootstrapIfNeeded() {
         guard !bootstrapped else { return }
         bootstrapped = true
         store.onChanged = { [weak stats] in
@@ -69,41 +70,55 @@ struct ExeApp: App {
         stats.startPolling()
         supervisor.start()
     }
+}
+
+private struct MenuBarLabel: View {
+    @ObservedObject var supervisor: DeviceSupervisor
+    @ObservedObject var permissions: PermissionsModel
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: supervisor.isRunning ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
+            if permissions.missingCount > 0 {
+                Image(systemName: "exclamationmark.circle.fill")
+            }
+        }
+    }
+}
+
+@main
+struct ExeApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
         Window("eXe 控制面板", id: "control-panel") {
             ControlPanelView()
-                .environmentObject(supervisor)
-                .environmentObject(store)
-                .environmentObject(stats)
-                .environmentObject(permissions)
-                .environmentObject(login)
-                .environmentObject(navigation)
+                .environmentObject(delegate.supervisor)
+                .environmentObject(delegate.store)
+                .environmentObject(delegate.stats)
+                .environmentObject(delegate.permissions)
+                .environmentObject(delegate.login)
+                .environmentObject(delegate.navigation)
                 .frame(minWidth: 860, minHeight: 580)
-                .task { bootstrapIfNeeded() }
+                .task { delegate.bootstrapIfNeeded() }
         }
         .defaultSize(width: 940, height: 640)
 
         MenuBarExtra {
             TrayPopoverView()
-                .environmentObject(supervisor)
-                .environmentObject(store)
-                .environmentObject(stats)
-                .environmentObject(permissions)
-                .environmentObject(navigation)
+                .environmentObject(delegate.supervisor)
+                .environmentObject(delegate.store)
+                .environmentObject(delegate.stats)
+                .environmentObject(delegate.permissions)
+                .environmentObject(delegate.navigation)
                 .task {
-                    bootstrapIfNeeded()
-                    store.reload()
-                    stats.refresh()
-                    permissions.refresh()
+                    delegate.bootstrapIfNeeded()
+                    delegate.store.reload()
+                    delegate.stats.refresh()
+                    delegate.permissions.refresh()
                 }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: supervisor.isRunning ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
-                if permissions.missingCount > 0 {
-                    Image(systemName: "exclamationmark.circle.fill")
-                }
-            }
+            MenuBarLabel(supervisor: delegate.supervisor, permissions: delegate.permissions)
         }
         .menuBarExtraStyle(.window)
     }
