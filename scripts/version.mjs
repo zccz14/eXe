@@ -69,6 +69,16 @@ syncVersionField(
   "workspace crate versions",
   true,
 );
+syncVersionField(
+  "clients/android/app/build.gradle.kts",
+  /(versionName = ")([^"]+)(")/,
+  "android versionName",
+);
+syncVersionField(
+  "clients/ios/ExeApp/Info.plist",
+  /(<key>CFBundleShortVersionString<\/key>\s*<string>)([^<]+)(<\/string>)/,
+  "ios CFBundleShortVersionString",
+);
 
 if (check && drift.length > 0) {
   console.error(`version drift (every component must be ${version}):`);

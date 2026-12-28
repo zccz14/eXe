@@ -49,8 +49,9 @@ flowchart LR
 | `console/` | 控制台 GUI（Pages），无登录 | React + Vite + shadcn |
 | `clients/crates/exe-core` | 协议 / 密码学（无平台假设） | Rust |
 | `clients/crates/exe-cli` | 桌面 binary：既当设备，也当调用方（`exe mcp`） | Rust |
-| `clients/android/` | Android app（JNI 复用 exe-core） | Rust + Kotlin |
-| `clients/ios/` | iOS app（staticlib 复用 exe-core） | Rust + SwiftUI |
+| `clients/crates/exe-mobile` | 移动端共享核心（JNI / C ABI + iOS 应用内 POSIX shell 引擎） | Rust |
+| `clients/android/` | Android 原生应用（前台服务保活、信任管理、统计、`/system/bin/sh`） | Rust + Kotlin |
+| `clients/ios/` | iOS 原生应用（SwiftUI、Files 共享工作区、应用内 POSIX shell） | Rust + SwiftUI |
 | `clients/macos/` | macOS 原生桌面客户端（默认）：托盘弹窗、控制面板、授权与权限 | Swift + SwiftUI |
 | `clients/windows/` | Windows 原生桌面客户端（默认）：托盘弹窗、控制面板、授权与权限 | C# + WPF (.NET 9 Fluent) |
 | `clients/linux/` | Linux 原生桌面客户端（默认）：D-Bus 托盘弹窗、控制面板、授权与权限 | C + GTK4 + libadwaita |
@@ -138,7 +139,7 @@ dsh plugin --profile web add dsh-plugin-exe
 ## 发布
 
 客户端二进制在 GitHub Releases 上，控制台的「下载客户端」指向最新一版；安装脚本随发布一起
-发（`/download/install.sh`，再由 `/install.sh` 转发）。macOS / Windows / Linux 均随每次 Release 发布开箱即用的原生桌面客户端（内置 `exe` 内核），详见 [`docs/APP.md`](docs/APP.md)。
+发（`/download/install.sh`，再由 `/install.sh` 转发）。macOS / Windows / Linux 原生桌面客户端（内置 `exe` 内核）以及 Android APK 与 iOS 未签名 IPA 均随每次 Release 发布，详见 [`docs/APP.md`](docs/APP.md) 与 [`docs/MOBILE-SHELL.md`](docs/MOBILE-SHELL.md)。
 
 设备会自己往前走：每小时验一次签名过的 `manifest.json`，比自己的新就装，装完交给
 supervisor 重启，活过 90 秒才算数——站不住就把上一版换回来并把那个版本拉黑。

@@ -259,51 +259,109 @@ jobs:
             out/exe-app-x86_64-unknown-linux-gnu.tar.gz
             out/exe-app-x86_64-unknown-linux-gnu.tar.gz.sha256
 
-  mobile:
-    name: mobile libraries (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-linux-android
-            os: ubuntu-latest
-            ndk: true
-          - target: aarch64-apple-ios
-            os: macos-15
-    runs-on: ${{ matrix.os }}
-    continue-on-error: true
+  mobile-app-android:
+    needs: [version]
+    name: eXe Android APK (aarch64)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: clients
-      - uses: nttld/setup-ndk@v1
-        if: matrix.ndk
+      - uses: actions/setup-java@v4
         with:
-          ndk-version: r27c
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install Android SDK components
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - name: Install cargo-ndk
-        if: matrix.ndk
-        working-directory: clients
         run: cargo install cargo-ndk --version 4.1.2 --locked
-      - if: matrix.ndk
-        working-directory: clients
-        run: cargo ndk -t arm64-v8a build -p exe-mobile --release
-      - if: ${{ !matrix.ndk }}
-        run: cargo build --manifest-path clients/Cargo.toml -p exe-mobile --release --target ${{ matrix.target }}
+      - name: Decode optional Android release keystore
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE" ]; then
+            echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.p12"
+            {
+              echo "EXE_ANDROID_KEYSTORE=$RUNNER_TEMP/release.p12"
+              echo "EXE_ANDROID_KEYSTORE_PASSWORD=$STORE_PASSWORD"
+              echo "EXE_ANDROID_KEY_ALIAS=$KEY_ALIAS"
+              echo "EXE_ANDROID_KEY_PASSWORD=$KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set; signing release APK with debug key"
+          fi
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Assemble release APK
+        run: cd clients/android && ./gradlew --no-daemon :app:assembleRelease
+      - name: Package Android APK
+        run: |
+          mkdir -p out
+          cp clients/android/app/build/outputs/apk/release/app-release.apk out/exe-app-android-aarch64.apk
+          cd out
+          sha256sum exe-app-android-aarch64.apk > exe-app-android-aarch64.apk.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: mobile-${{ matrix.target }}
+          name: exe-app-android-aarch64
           path: |
-            clients/target/${{ matrix.target }}/release/libexe_mobile.a
-            clients/target/${{ matrix.target }}/release/libexe_mobile.so
-          if-no-files-found: ignore
+            out/exe-app-android-aarch64.apk
+            out/exe-app-android-aarch64.apk.sha256
+
+  mobile-app-ios:
+    needs: [version]
+    name: eXe iOS Unsigned IPA (aarch64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients
+      - name: Install xcodegen
+        run: brew install xcodegen
+      - name: Generate the Xcode project
+        run: cd clients/ios && xcodegen generate
+      - name: Build the app (device, unsigned)
+        run: |
+          cd clients/ios
+          xcodebuild -project eXe.xcodeproj -scheme eXe \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO build
+      - name: Package unsigned IPA
+        run: |
+          set -eu
+          APP="$RUNNER_TEMP/dd/Build/Products/Release-iphoneos/eXe.app"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out
+          zip -qry exe-app-ios-aarch64.ipa Payload
+          rm -rf Payload
+          shasum -a 256 exe-app-ios-aarch64.ipa > exe-app-ios-aarch64.ipa.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exe-app-ios-aarch64
+          path: |
+            out/exe-app-ios-aarch64.ipa
+            out/exe-app-ios-aarch64.ipa.sha256
 
   publish:
     name: publish release
-    needs: [desktop, desktop-app-macos, desktop-app-windows, desktop-app-linux]
+    needs: [desktop, desktop-app-macos, desktop-app-windows, desktop-app-linux, mobile-app-android, mobile-app-ios]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

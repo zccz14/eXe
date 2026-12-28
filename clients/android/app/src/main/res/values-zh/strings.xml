@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">eXe</string>
+    <string name="enable_device">启用 eXe</string>
+    <string name="enable_hint">通过单向出站 SSE 长连接在后台保持在线，仅接受下方信任列表中调用方签名的指令。</string>
+
+    <string name="phase_stopped">已停止</string>
+    <string name="phase_starting">启动中…</string>
+    <string name="phase_connecting">正在连接 %1$s…</string>
+    <string name="phase_online">在线 · %1$s</string>
+    <string name="phase_reconnecting">重连中（第 %1$d 次）：%2$s</string>
+    <string name="phase_failed">失败：%1$s</string>
+    <string name="status_native_error">原生核心不可用：%1$s</string>
+    <string name="retry">重试</string>
+
+    <string name="section_address">本机地址</string>
+    <string name="address_hint">将此 Ed25519 地址填入调用方（exe.ntnl.io、exe mcp 或 Cybion），再把调用方地址添加到下方信任列表。</string>
+    <string name="copy">复制</string>
+    <string name="copied">已复制本机地址</string>
+    <string name="share">分享</string>
+    <string name="share_title">分享 eXe 设备地址</string>
+
+    <string name="section_trust">信任的调用方（trust）</string>
+    <string name="trust_placeholder">粘贴调用方地址（base58）</string>
+    <string name="paste">粘贴</string>
+    <string name="allow">添加授权</string>
+    <string name="revoke">撤销</string>
+    <string name="trust_empty">尚无信任调用方，添加前本机将拒绝一切调用。</string>
+    <string name="trust_added">已授权调用方（已热生效）</string>
+    <string name="trust_removed">已撤销授权</string>
+    <string name="trust_caller_stats">累计 %1$d 次（成功 %2$d · 失败 %3$d）</string>
+
+    <string name="section_stats">调用统计</string>
+    <string name="stats_summary">累计 %1$d · 24h %2$d · 成功 %3$d · 失败 %4$d · 拒绝 %5$d · 均耗 %6$dms</string>
+    <string name="view_activity">查看最近调用与授权记录</string>
+    <string name="activity_title">最近记录</string>
+    <string name="activity_empty">暂无调用或授权记录。</string>
+
+    <string name="section_permissions">后台保活与权限</string>
+    <string name="permission_notifications">通知权限</string>
+    <string name="permission_battery">电池优化豁免</string>
+    <string name="permission_granted">%1$s：已授予</string>
+    <string name="permission_missing">%1$s：未授予</string>
+    <string name="open_settings">设置</string>
+
+    <string name="reset_identity">重置本机密钥</string>
+    <string name="reset_confirm">生成一把新的 Ed25519 设备密钥？本机将获得全新地址，原有调用方需要重新填入新地址。</string>
+    <string name="reset_done">已生成新的本机地址</string>
+
+    <string name="notification_channel_name">eXe 设备状态</string>
+    <string name="notification_channel_description">显示 eXe 正在后台接受受信任调用。</string>
+    <string name="notification_title">eXe</string>
+    <string name="notification_text">正在后台运行并等待受信任调用</string>
+    <string name="notification_stop">停止</string>
+
+    <string name="footer">v%1$s · exe.ntnl.io · /system/bin/sh 沙盒</string>
+</resources>
