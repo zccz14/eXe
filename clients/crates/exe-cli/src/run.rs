@@ -1,4 +1,6 @@
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -159,18 +161,84 @@ fn retry_after(response: &reqwest::Response) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
+/// Lifecycle phases reported by [`run_with_options`] for embedded hosts
+/// (Android / iOS shells) that render live connection state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunPhase {
+    Starting,
+    Connecting {
+        endpoint: String,
+    },
+    Online {
+        endpoint: String,
+        run_id: String,
+        since: u64,
+    },
+    Reconnecting {
+        attempt: u32,
+        endpoint: String,
+        last_error: String,
+    },
+}
+
+pub type StatusHook = Arc<dyn Fn(RunPhase) + Send + Sync>;
+pub type ToolExecFn = Arc<
+    dyn Fn(
+            String,
+            String,
+            u64,
+            watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = String> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Runtime hooks so mobile shells reuse the exact desktop relay loop,
+/// verification, idempotency, and attachment upload logic without forking it.
+pub struct RunOptions {
+    pub platform: Option<String>,
+    pub version: Option<String>,
+    pub enable_auto_update: bool,
+    pub enable_shell_env_probe: bool,
+    pub enable_lock: bool,
+    pub shutdown: Option<watch::Receiver<bool>>,
+    pub reload: Option<Arc<Notify>>,
+    pub on_phase: Option<StatusHook>,
+    pub tool_executor: Option<ToolExecFn>,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            platform: None,
+            version: None,
+            enable_auto_update: true,
+            enable_shell_env_probe: true,
+            enable_lock: true,
+            shutdown: None,
+            reload: None,
+            on_phase: None,
+            tool_executor: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Client {
     http: reqwest::Client,
     stream_http: reqwest::Client,
     selector: Arc<Selector>,
     identity: Identity,
-    /// Reloaded on SIGHUP and disk polling so a new caller needs no restart.
+    /// Reloaded on SIGHUP, disk polling, or an explicit host reload signal.
     trust: Arc<RwLock<Vec<String>>>,
     /// This process, not this device: a restart changes it. The relay uses it to
     /// tell "the process that took your call is gone" from "it is still working",
     /// and to refuse to re-deliver a call whose side effects may already exist.
     run_id: String,
+    platform: String,
+    version: String,
+    on_phase: Option<StatusHook>,
+    tool_executor: Option<ToolExecFn>,
     /// Cancel handles for calls currently executing.
     cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     /// Counts every in-flight execution and upload so upgrades wait for them.
@@ -194,36 +262,89 @@ impl Drop for ActiveGuard {
 }
 
 pub async fn run(config: Config) -> Result<()> {
+    run_with_options(config, RunOptions::default()).await
+}
+
+fn emit_phase(hook: &Option<StatusHook>, phase: RunPhase) {
+    if let Some(callback) = hook {
+        callback(phase);
+    }
+}
+
+fn is_shutdown(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow()
+}
+
+async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn sleep_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    if is_shutdown(shutdown) {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => false,
+        _ = wait_shutdown(shutdown) => true,
+    }
+}
+
+pub async fn run_with_options(config: Config, options: RunOptions) -> Result<()> {
     // A service has no terminal: the previous generation of the log is kept, and
     // a second process on this address is refused before it can run anything twice.
     crate::logs::rotate();
     // Before the address is claimed: a pending upgrade either confirms itself or
     // puts the previous binary back, and the relay only ever sees the survivor.
-    update::begin_trial()?;
-    let _lock = crate::lock::acquire()?;
+    if options.enable_auto_update {
+        update::begin_trial()?;
+    }
+    let _lock = if options.enable_lock {
+        Some(crate::lock::acquire()?)
+    } else {
+        None
+    };
     let identity = config.identity()?;
     let bad_trust = config.check_trust();
     if !bad_trust.is_empty() {
         bail!("trust contains entries that are not eXe addresses: {bad_trust:?}");
     }
     if config.trust.is_empty() {
-        warn!("trust is empty: this device will refuse every call until `exe trust <address>` names a caller");
+        warn!("trust is empty: this device will refuse every call until a caller is trusted");
     }
     let endpoints = config.endpoints();
+    let platform = options.platform.unwrap_or_else(config::platform);
+    let version = options
+        .version
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let on_phase = options.on_phase;
+    let (_default_shutdown_tx, default_shutdown_rx) = watch::channel(false);
+    let mut shutdown = options.shutdown.unwrap_or(default_shutdown_rx);
+
+    emit_phase(&on_phase, RunPhase::Starting);
     info!(
         address = identity.address().as_str(),
         endpoints = ?endpoints,
         trust = ?config.trust,
+        platform = platform.as_str(),
+        version = version.as_str(),
         "eXe client starting"
     );
 
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .user_agent(concat!("exe/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("exe/{version}"))
         .build()?;
     let stream_http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .user_agent(concat!("exe/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("exe/{version}"))
         .build()?;
     let selector = Selector::new(endpoints.clone())?;
     let run_id = uuid::Uuid::now_v7().to_string();
@@ -233,7 +354,8 @@ pub async fn run(config: Config) -> Result<()> {
 
     // The device keeps itself current without anyone visiting it: one signed
     // check an hour, and an upgrade only while nothing is executing or uploading.
-    if config.update.auto
+    if options.enable_auto_update
+        && config.update.auto
         && std::env::var("EXE_UPDATE")
             .map(|value| value != "off")
             .unwrap_or(true)
@@ -251,27 +373,61 @@ pub async fn run(config: Config) -> Result<()> {
 
     let trust: Arc<RwLock<Vec<String>>> = Arc::new(RwLock::new(config.trust.clone()));
     let reload = Arc::new(Notify::new());
+    if let Some(external_reload) = options.reload {
+        let trust = trust.clone();
+        let notify = reload.clone();
+        let mut bg_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = external_reload.notified() => {
+                        match config::load() {
+                            Ok(fresh) => {
+                                let count = fresh.trust.len();
+                                if let Ok(mut current) = trust.write() {
+                                    *current = fresh.trust.clone();
+                                }
+                                info!(callers = count, "trust reloaded by host; re-registering");
+                                notify.notify_one();
+                            }
+                            Err(error) => warn!(%error, "could not reload the configuration"),
+                        }
+                    }
+                    _ = wait_shutdown(&mut bg_shutdown) => break,
+                }
+            }
+        });
+    }
     #[cfg(unix)]
     {
         let trust = trust.clone();
         let notify = reload.clone();
+        let mut bg_shutdown = shutdown.clone();
         tokio::spawn(async move {
             let Ok(mut hangup) =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
             else {
                 return;
             };
-            while hangup.recv().await.is_some() {
-                match config::load() {
-                    Ok(fresh) => {
-                        let count = fresh.trust.len();
-                        if let Ok(mut current) = trust.write() {
-                            *current = fresh.trust.clone();
+            loop {
+                tokio::select! {
+                    sig = hangup.recv() => {
+                        if sig.is_none() {
+                            break;
                         }
-                        info!(callers = count, "trust reloaded; re-registering");
-                        notify.notify_one();
+                        match config::load() {
+                            Ok(fresh) => {
+                                let count = fresh.trust.len();
+                                if let Ok(mut current) = trust.write() {
+                                    *current = fresh.trust.clone();
+                                }
+                                info!(callers = count, "trust reloaded; re-registering");
+                                notify.notify_one();
+                            }
+                            Err(error) => warn!(%error, "could not reload the configuration"),
+                        }
                     }
-                    Err(error) => warn!(%error, "could not reload the configuration"),
+                    _ = wait_shutdown(&mut bg_shutdown) => break,
                 }
             }
         });
@@ -280,11 +436,14 @@ pub async fn run(config: Config) -> Result<()> {
     {
         let trust = trust.clone();
         let notify = reload.clone();
+        let mut bg_shutdown = shutdown.clone();
         tokio::spawn(async move {
             let path = config::config_path();
             let mut seen = stamp(&path);
             loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                if sleep_or_shutdown(Duration::from_secs(2), &mut bg_shutdown).await {
+                    break;
+                }
                 let now = stamp(&path);
                 if now == seen {
                     continue;
@@ -311,9 +470,12 @@ pub async fn run(config: Config) -> Result<()> {
     {
         let reprobe_http = http.clone();
         let reprobe_selector = selector.clone();
+        let mut bg_shutdown = shutdown.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(REPROBE_INTERVAL).await;
+                if sleep_or_shutdown(REPROBE_INTERVAL, &mut bg_shutdown).await {
+                    break;
+                }
                 candidates::rebalance(&reprobe_http, &reprobe_selector).await;
             }
         });
@@ -322,10 +484,18 @@ pub async fn run(config: Config) -> Result<()> {
     // Initialise the user's shell environment once in parallel with the initial
     // relay probe so `sh -c` calls inherit Homebrew, language managers, and
     // locale even when launchd / systemd started the daemon with a bare PATH.
-    let (_, chosen) = tokio::join!(
-        crate::shell_env::init(),
-        candidates::choose(&http, &selector)
-    );
+    let chosen = if options.enable_shell_env_probe {
+        let (_, chosen) = tokio::join!(
+            crate::shell_env::init(),
+            candidates::choose(&http, &selector)
+        );
+        chosen
+    } else {
+        tokio::select! {
+            chosen = candidates::choose(&http, &selector) => chosen,
+            _ = wait_shutdown(&mut shutdown) => return Ok(()),
+        }
+    };
     let mut probed = chosen.is_some();
     let client = Client {
         http: http.clone(),
@@ -334,6 +504,10 @@ pub async fn run(config: Config) -> Result<()> {
         identity,
         trust,
         run_id,
+        platform,
+        version,
+        on_phase: on_phase.clone(),
+        tool_executor: options.tool_executor,
         cancels,
         active,
         results,
@@ -341,17 +515,52 @@ pub async fn run(config: Config) -> Result<()> {
 
     let mut failures = 0u32;
     loop {
+        if is_shutdown(&shutdown) {
+            break;
+        }
         if !probed {
-            probed = candidates::choose(&http, &selector).await.is_some();
+            let probe = tokio::select! {
+                chosen = candidates::choose(&http, &selector) => chosen,
+                _ = wait_shutdown(&mut shutdown) => break,
+            };
+            probed = probe.is_some();
             if !probed {
                 failures += 1;
-                tokio::time::sleep(retry_delay(failures)).await;
+                emit_phase(
+                    &on_phase,
+                    RunPhase::Reconnecting {
+                        attempt: failures,
+                        endpoint: selector.current(),
+                        last_error: "no relay endpoint answered".to_owned(),
+                    },
+                );
+                if sleep_or_shutdown(retry_delay(failures), &mut shutdown).await {
+                    break;
+                }
                 continue;
             }
         }
-        if let Err(error) = client.register().await {
+        emit_phase(
+            &on_phase,
+            RunPhase::Connecting {
+                endpoint: selector.current(),
+            },
+        );
+        let reg_result = tokio::select! {
+            res = client.register() => res,
+            _ = wait_shutdown(&mut shutdown) => break,
+        };
+        if let Err(error) = reg_result {
             warn!(%error, endpoint = selector.current().as_str(), "self-registration failed; will retry");
             failures += 1;
+            emit_phase(
+                &on_phase,
+                RunPhase::Reconnecting {
+                    attempt: failures,
+                    endpoint: selector.current(),
+                    last_error: error.to_string(),
+                },
+            );
             if failures % FAILURES_BEFORE_SWITCH == 0 && selector.len() > 1 {
                 let next = selector.advance();
                 warn!(
@@ -362,26 +571,45 @@ pub async fn run(config: Config) -> Result<()> {
             if failures >= FAILURES_BEFORE_SWITCH * (selector.len() as u32) {
                 probed = false;
             }
-            tokio::time::sleep(retry_delay(failures)).await;
+            if sleep_or_shutdown(retry_delay(failures), &mut shutdown).await {
+                break;
+            }
             continue;
         }
         match client
             .listen(
                 &reload,
+                &mut shutdown,
                 STREAM_HEADERS_TIMEOUT,
                 STREAM_IDLE_TIMEOUT,
                 STREAM_HEARTBEAT_TIMEOUT,
             )
             .await
         {
-            // Normal stream rotation or intentional endpoint switch.
+            // Normal stream rotation, intentional endpoint switch, or host shutdown.
             Ok(()) => {
+                if is_shutdown(&shutdown) {
+                    break;
+                }
                 failures = 0;
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                if sleep_or_shutdown(Duration::from_secs(1), &mut shutdown).await {
+                    break;
+                }
             }
             Err(error) => {
+                if is_shutdown(&shutdown) {
+                    break;
+                }
                 warn!(%error, endpoint = selector.current().as_str(), "event stream ended; reconnecting");
                 failures += 1;
+                emit_phase(
+                    &on_phase,
+                    RunPhase::Reconnecting {
+                        attempt: failures,
+                        endpoint: selector.current(),
+                        last_error: error.to_string(),
+                    },
+                );
                 if failures % FAILURES_BEFORE_SWITCH == 0 && selector.len() > 1 {
                     let next = selector.advance();
                     warn!(
@@ -392,12 +620,20 @@ pub async fn run(config: Config) -> Result<()> {
                 if failures >= FAILURES_BEFORE_SWITCH * (selector.len() as u32) {
                     probed = false;
                 }
-                tokio::time::sleep(retry_delay(failures)).await;
+                if sleep_or_shutdown(retry_delay(failures), &mut shutdown).await {
+                    break;
+                }
             }
         }
     }
-}
 
+    // Cancel any in-flight tool calls on graceful shutdown.
+    let cancels = client.cancels.lock().await;
+    for sender in cancels.values() {
+        let _ = sender.send(true);
+    }
+    Ok(())
+}
 fn signed(
     mut request: reqwest::RequestBuilder,
     identity: &Identity,
@@ -420,8 +656,8 @@ impl Client {
                 .put(format!("{base}{path}"))
                 .timeout(REQUEST_TIMEOUT)
                 .json(&serde_json::json!({
-                    "platform": config::platform(),
-                    "version": env!("CARGO_PKG_VERSION"),
+                    "platform": self.platform.as_str(),
+                    "version": self.version.as_str(),
                     "trust": self.trust.read().map(|list| list.join(",")).unwrap_or_default(),
                     "run_id": self.run_id.as_str(),
                 })),
@@ -440,6 +676,7 @@ impl Client {
     async fn listen(
         &self,
         reload: &Notify,
+        shutdown: &mut watch::Receiver<bool>,
         headers_timeout: Duration,
         idle_timeout: Duration,
         heartbeat_timeout: Duration,
@@ -453,20 +690,32 @@ impl Client {
             "GET",
             &path,
         );
-        let response = tokio::time::timeout(headers_timeout, request.send())
-            .await
-            .context("event stream headers timeout")?
-            .context("could not open the event stream")?;
+        let response = tokio::select! {
+            res = tokio::time::timeout(headers_timeout, request.send()) => {
+                res.context("event stream headers timeout")?
+                    .context("could not open the event stream")?
+            }
+            _ = wait_shutdown(shutdown) => return Ok(()),
+        };
         if !response.status().is_success() {
             bail!("event stream rejected with {}", response.status());
         }
         info!("subscribed to the event stream");
+        emit_phase(
+            &self.on_phase,
+            RunPhase::Online {
+                endpoint: base.clone(),
+                run_id: self.run_id.clone(),
+                since: unix_now(),
+            },
+        );
 
         let mut stream = response.bytes_stream();
         let mut buffer: Vec<u8> = Vec::with_capacity(8192);
         let mut last_event = Instant::now();
         loop {
             tokio::select! {
+                _ = wait_shutdown(shutdown) => return Ok(()),
                 switched = switch.changed() => {
                     if switched.is_err() {
                         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -758,8 +1007,17 @@ impl Client {
             "executing"
         );
         let started = Instant::now();
-        let full =
-            crate::exec::execute(&sealed.name, &sealed.args, call.expires_at, &mut cancel).await;
+        let full = if let Some(executor) = &self.tool_executor {
+            executor(
+                sealed.name.clone(),
+                sealed.args.clone(),
+                call.expires_at,
+                cancel.clone(),
+            )
+            .await
+        } else {
+            crate::exec::execute(&sealed.name, &sealed.args, call.expires_at, &mut cancel).await
+        };
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let parsed = serde_json::from_str::<serde_json::Value>(&full).ok();
         let ok = parsed
@@ -919,6 +1177,10 @@ mod tests {
             identity: device,
             trust: Arc::new(RwLock::new(vec![caller_addr])),
             run_id: "test-run-id".into(),
+            platform: config::platform(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            on_phase: None,
+            tool_executor: None,
             cancels: Arc::default(),
             active: Arc::new(AtomicUsize::new(0)),
             results: Arc::default(),
@@ -1027,9 +1289,11 @@ mod tests {
 
         let client = make_client(url, device.clone(), caller.address());
         let reload = Notify::new();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
         client
             .listen(
                 &reload,
+                &mut shutdown_rx,
                 Duration::from_secs(5),
                 Duration::from_secs(5),
                 Duration::from_secs(5),
@@ -1111,9 +1375,11 @@ mod tests {
 
         let client = make_client(url, device.clone(), caller.address());
         let reload = Notify::new();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
         client
             .listen(
                 &reload,
+                &mut shutdown_rx,
                 Duration::from_secs(5),
                 Duration::from_secs(5),
                 Duration::from_secs(5),
@@ -1158,9 +1424,11 @@ mod tests {
 
         let client = make_client(url, device, caller.address());
         let reload = Notify::new();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let error = client
             .listen(
                 &reload,
+                &mut shutdown_rx,
                 Duration::from_secs(5),
                 Duration::from_secs(5),
                 Duration::from_millis(300),

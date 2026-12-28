@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">eXe</string>
+    <string name="enable_device">Enable eXe</string>
+    <string name="enable_hint">Runs in the background via an outbound-only SSE stream. Only callers in Trust below can invoke this phone.</string>
+
+    <string name="phase_stopped">Stopped</string>
+    <string name="phase_starting">Starting…</string>
+    <string name="phase_connecting">Connecting to %1$s…</string>
+    <string name="phase_online">Online · %1$s</string>
+    <string name="phase_reconnecting">Reconnecting (attempt %1$d): %2$s</string>
+    <string name="phase_failed">Failed: %1$s</string>
+    <string name="status_native_error">Native core unavailable: %1$s</string>
+    <string name="retry">Retry</string>
+
+    <string name="section_address">This device\'s address</string>
+    <string name="address_hint">Paste this Ed25519 address into your caller (exe.ntnl.io, exe mcp, or Cybion), then add the caller\'s address to Trust below.</string>
+    <string name="copy">Copy</string>
+    <string name="copied">Address copied</string>
+    <string name="share">Share</string>
+    <string name="share_title">Share eXe device address</string>
+
+    <string name="section_trust">Trusted callers</string>
+    <string name="trust_placeholder">Paste caller address (base58)</string>
+    <string name="paste">Paste</string>
+    <string name="allow">Allow</string>
+    <string name="revoke">Revoke</string>
+    <string name="trust_empty">No trusted callers yet. All incoming calls are refused until you add one.</string>
+    <string name="trust_added">Caller added (hot reloaded)</string>
+    <string name="trust_removed">Caller revoked</string>
+    <string name="trust_caller_stats">%1$d calls (%2$d ok · %3$d failed)</string>
+
+    <string name="section_stats">Call statistics</string>
+    <string name="stats_summary">Total %1$d · 24h %2$d · OK %3$d · Failed %4$d · Rejected %5$d · Avg %6$dms</string>
+    <string name="view_activity">View recent calls &amp; auth log</string>
+    <string name="activity_title">Recent activity</string>
+    <string name="activity_empty">No call or authorization records yet.</string>
+
+    <string name="section_permissions">Background &amp; permissions</string>
+    <string name="permission_notifications">Notifications</string>
+    <string name="permission_battery">Battery</string>
+    <string name="permission_granted">%1$s: Granted</string>
+    <string name="permission_missing">%1$s: Missing</string>
+    <string name="open_settings">Settings</string>
+
+    <string name="reset_identity">Reset device key</string>
+    <string name="reset_confirm">Generate a new Ed25519 device key? This phone will get a new address and existing callers will need to update it.</string>
+    <string name="reset_done">Generated a new device address</string>
+
+    <string name="notification_channel_name">eXe device status</string>
+    <string name="notification_channel_description">Shows that eXe is running in the background.</string>
+    <string name="notification_title">eXe</string>
+    <string name="notification_text">Serving trusted calls in the background</string>
+    <string name="notification_stop">Stop</string>
+
+    <string name="footer">v%1$s · exe.ntnl.io · /system/bin/sh sandbox</string>
+</resources>

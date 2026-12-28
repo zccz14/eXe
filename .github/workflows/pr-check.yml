@@ -129,29 +129,60 @@ jobs:
           name: exe-app-linux
           path: dist/linux-x86_64
 
-  mobile:
-    name: mobile libraries
+  app-android:
+    name: android app (kotlin + rust jni)
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-      - name: Install NDK
-        uses: nttld/setup-ndk@v1
+      - uses: Swatinem/rust-cache@v2
         with:
-          ndk-version: r27c
+          workspaces: clients
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install Android SDK components
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - name: Install cargo-ndk
-        working-directory: clients
         run: cargo install cargo-ndk --version 4.1.2 --locked
-      - name: Build the Android library
-        working-directory: clients
-        run: cargo ndk -t arm64-v8a build -p exe-mobile --release
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build debug APK
+        run: cd clients/android && ./gradlew --no-daemon :app:assembleDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: exe-android-arm64
-          path: clients/target/aarch64-linux-android/release/libexe_mobile.so
+          name: exe-app-android-debug
+          path: clients/android/app/build/outputs/apk/debug/*.apk
+
+  app-ios:
+    name: ios app (swiftui + rust staticlib)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients
+      - name: Install xcodegen
+        run: brew install xcodegen
+      - name: Generate the Xcode project
+        run: cd clients/ios && xcodegen generate
+      - name: Build the app (device, unsigned)
+        run: |
+          cd clients/ios
+          xcodebuild -project eXe.xcodeproj -scheme eXe \
+            -configuration Debug -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO build
 
   sutra:
     name: sutra (contract coverage & limits)
@@ -165,7 +196,7 @@ jobs:
 
   pr-check:
     name: pr-check
-    needs: [worker, rust, integration, app-macos, app-windows, app-linux, sutra]
+    needs: [worker, rust, integration, app-macos, app-windows, app-linux, app-android, app-ios, sutra]
     runs-on: ubuntu-latest
     steps:
       - run: echo "all required checks passed"

@@ -20,8 +20,8 @@ use tokio::sync::watch;
 
 use crate::process::{self, ExecError};
 
-const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
-const MAX_OUTPUT_BYTES: usize = 10_000_000;
+pub const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
+pub const MAX_OUTPUT_BYTES: usize = 10_000_000;
 pub const MAX_VIEW_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
 pub const AGENT_BROWSER_INSTALL: &str = if cfg!(target_os = "macos") {
@@ -36,11 +36,11 @@ pub const AGENT_DESKTOP_INSTALL: &str = if cfg!(target_os = "macos") {
     "npm install -g agent-desktop  # or download binary: https://github.com/vercel-labs/agent-desktop/releases"
 };
 
-fn failure(code: &str, error: &str) -> String {
+pub fn failure(code: &str, error: &str) -> String {
     json!({ "ok": false, "code": code, "error": error }).to_string()
 }
 
-fn from_exec_error(error: ExecError) -> String {
+pub fn from_exec_error(error: ExecError) -> String {
     match error {
         ExecError::Cancelled => failure("cancelled", "call cancelled by the caller"),
         ExecError::TimedOut(limit) => failure(
@@ -52,7 +52,7 @@ fn from_exec_error(error: ExecError) -> String {
     }
 }
 
-fn truncate(bytes: &[u8], limit: usize) -> String {
+pub fn truncate(bytes: &[u8], limit: usize) -> String {
     let slice = if bytes.len() > limit {
         &bytes[..limit]
     } else {
@@ -88,7 +88,7 @@ pub async fn execute(
 
 /// The caller asks, the envelope answers: whatever `timeout_seconds` says, the
 /// command cannot run past the moment the call itself expires.
-fn budget(
+pub fn budget(
     args: &Value,
     default_seconds: u64,
     expires_at: u64,
@@ -114,7 +114,7 @@ fn required_string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 
 // --- shell -------------------------------------------------------------------
 
-fn parse_env(args: &Value) -> std::result::Result<Vec<(&str, &str)>, String> {
+pub fn parse_env(args: &Value) -> std::result::Result<Vec<(&str, &str)>, String> {
     let Some(value) = args.get("env") else {
         return Ok(Vec::new());
     };
@@ -155,7 +155,14 @@ async fn shell(args: &Value, expires_at: u64, cancel: &mut watch::Receiver<bool>
         Ok(envs) => envs,
         Err(error) => return failure("invalid_args", &error),
     };
-    let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+    let shell_bin = if cfg!(windows) {
+        "cmd"
+    } else if cfg!(target_os = "android") {
+        "/system/bin/sh"
+    } else {
+        "sh"
+    };
+    let mut cmd = Command::new(shell_bin);
     if cfg!(windows) {
         cmd.arg("/C").arg(command);
     } else {
@@ -208,11 +215,19 @@ pub fn image_media_type(bytes: &[u8]) -> Option<&'static str> {
 }
 
 async fn view_image(args: &Value) -> String {
+    view_image_in(args, None).await
+}
+
+pub async fn view_image_in(args: &Value, base_dir: Option<&Path>) -> String {
     let path = match required_string(args, "path") {
         Ok(path) => path,
         Err(error) => return failure("invalid_args", &error.to_string()),
     };
-    let bytes = match tokio::fs::read(path).await {
+    let resolved = match base_dir {
+        Some(base) if !Path::new(path).is_absolute() => base.join(path),
+        _ => PathBuf::from(path),
+    };
+    let bytes = match tokio::fs::read(&resolved).await {
         Ok(bytes) => bytes,
         Err(error) => {
             return failure(
@@ -321,7 +336,14 @@ fn cli_status(name: &str, install: &str) -> Value {
 /// the optional `agent-browser` and `agent-desktop` CLIs are installed.
 pub async fn diagnostics() -> Value {
     let (_tx, mut cancel) = watch::channel(false);
-    let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+    let shell_bin = if cfg!(windows) {
+        "cmd"
+    } else if cfg!(target_os = "android") {
+        "/system/bin/sh"
+    } else {
+        "sh"
+    };
+    let mut cmd = Command::new(shell_bin);
     if cfg!(windows) {
         cmd.args(["/C", "echo exe-check"]);
     } else {
